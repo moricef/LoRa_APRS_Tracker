@@ -30,6 +30,7 @@
 #include <esp_log.h>
 
 #include "map_tiles.h"
+#include "map_pmtiles.h"
 #include "map_engine.h"
 #include "map_coordinate_math.h"
 #include "storage_utils.h"
@@ -47,7 +48,7 @@ static const char *TAG = "MapTiles";
 
 // Negative tile cache (tiles not found on SD — avoid repeated lookups)
 #define NOT_FOUND_CACHE_SIZE 128
-static std::vector<uint32_t> notFoundCache;
+static std::vector<uint64_t> notFoundCache;
 static int notFoundCacheIndex = 0;
 
 // Symbol cache in PSRAM
@@ -336,7 +337,7 @@ namespace MapTiles {
         }
 
         // 2. Negative cache
-        uint32_t tileHash = cacheSlot->tileHash;
+        uint64_t tileHash = cacheSlot->tileHash;
         for (const auto& hash : notFoundCache) {
             if (hash == tileHash) return false;
         }
@@ -658,6 +659,14 @@ namespace MapTiles {
         }
         map_zoom_index = bestIdx;
         map_current_zoom = newTable[bestIdx];
+    }
+
+    // Raster zoom table: the region PMTiles archive's range when one is open,
+    // else the fixed raster table. Switched only when it differs.
+    void switchToRasterZoomTable() {
+        int count = raster_zoom_count;
+        const int* table = MapPmTiles::isReady() ? MapPmTiles::zoomTable(&count) : raster_zooms;
+        if (map_available_zooms != table) switchZoomTable(table, count);
     }
 
     void initCenterTileFromLatLon(float lat, float lon) {

@@ -33,7 +33,7 @@ namespace MapEngine {
     struct CachedTile
     {
         lgfx::LGFX_Sprite* sprite;
-        uint32_t tileHash;
+        uint64_t tileHash;   // zoom<<40 | x<<20 | y (Z20 max)
         uint32_t lastAccess;
         bool isValid;
         char filePath[64];
@@ -101,6 +101,7 @@ namespace MapEngine {
     bool renderNavViewport(float centerLat, float centerLon, uint8_t zoom,
                            LGFX_Sprite &map, const char** regions, int regionCount);
     bool renderTile(const char* path, int16_t xOffset, int16_t yOffset, LGFX_Sprite &map, uint8_t zoom = 0);
+    bool renderTileFromMemory(uint8_t* data, size_t length, LGFX_Sprite &map);
 
     // --- Static Raster Cache API ---
     CachedTile* getRasterCacheSlot(int zoom, int tileX, int tileY);

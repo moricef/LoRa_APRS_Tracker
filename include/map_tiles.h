@@ -43,6 +43,7 @@ namespace MapTiles {
     // =========================================================================
 
     void switchZoomTable(const int* newTable, int newCount);
+    void switchToRasterZoomTable();
     void initCenterTileFromLatLon(float lat, float lon);
 
 } // namespace MapTiles

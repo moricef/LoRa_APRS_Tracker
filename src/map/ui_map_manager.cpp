@@ -30,6 +30,7 @@
 #include "ui_map_manager.h"
 #include "map_state.h"
 #include "map_tiles.h"
+#include "map_pmtiles.h"
 #include "map_render.h"
 #include "map_input.h"
 #include "configuration.h"
@@ -303,7 +304,7 @@ void redraw_map_canvas() {
                 navModeActive = false;
                 MapEngine::clearTileCache();
                 MapEngine::destroyNavPool();
-                MapTiles::switchZoomTable(raster_zooms, raster_zoom_count);
+                MapTiles::switchToRasterZoomTable();
             }
 
             // Enqueue async raster compositing on Core 0 (same pattern as NAV)
@@ -362,6 +363,18 @@ void create_map_screen() {
     // Discover and set the map region if it's not already defined
     MapTiles::discoverAndSetMapRegion();
 
+    // Raster PMTiles archive of the region: its zoom range replaces the fixed
+    // raster table, and its header center is the fallback default position.
+    if (MapPmTiles::open(map_current_region.c_str())) {
+        MapTiles::switchToRasterZoomTable();
+        float archiveLat, archiveLon;
+        if (defaultLat == 0.0f && defaultLon == 0.0f &&
+            MapPmTiles::center(&archiveLat, &archiveLon)) {
+            defaultLat = archiveLat;
+            defaultLon = archiveLon;
+        }
+    }
+
     // Scan raster Z6 to determine default position from tile coverage
     MapTiles::discoverDefaultPosition();
 
@@ -372,7 +385,8 @@ void create_map_screen() {
         map_center_lon = defaultLon;
     }
 
-    MapTiles::discoverNavRegions();
+    // Vector (NAV) maps are set aside on this branch: no NAV region is
+    // discovered, so the map stays on raster tiles at every zoom.
 
     ESP_LOGI(TAG, "Regions discovered - Maps: '%s', VectMaps: %d region(s)",
                   map_current_region.c_str(), navRegionCount);
@@ -619,7 +633,7 @@ void create_map_screen() {
                     MapEngine::destroyNavPool();
                 }
                 navModeActive = false;
-                MapTiles::switchZoomTable(raster_zooms, raster_zoom_count);
+                MapTiles::switchToRasterZoomTable();
                 // Raster viewport compositing into back sprite
                 if (backViewportSprite && frontViewportSprite) {
                     hasTiles = MapEngine::renderRasterViewport(

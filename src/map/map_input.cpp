@@ -220,7 +220,7 @@ namespace MapInput {
             navModeActive = false;
             MapEngine::clearTileCache();
             MapEngine::destroyNavPool();
-            MapTiles::switchZoomTable(raster_zooms, raster_zoom_count);
+            MapTiles::switchToRasterZoomTable();
             ESP_LOGI(TAG, "Zoom out: %d (NAV->raster)", map_current_zoom);
             if (btn_zoomout) lv_obj_add_state(btn_zoomout, LV_STATE_PRESSED);
             resetZoom();

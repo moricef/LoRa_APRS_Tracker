@@ -4,6 +4,7 @@
 #ifdef USE_LVGL_UI
 
 #include "map_engine.h"
+#include "map_pmtiles.h"
 #include "map_internal.h"
 #include "ui_map_manager.h"
 #include "sd_logger.h"
@@ -1311,7 +1312,7 @@ namespace MapEngine {
             return nullptr;
         }
     
-        uint32_t tileHash = (static_cast<uint32_t>(zoom) << 28) | (static_cast<uint32_t>(tileX) << 14) | static_cast<uint32_t>(tileY);
+        uint64_t tileHash = (static_cast<uint64_t>(zoom) << 40) | (static_cast<uint64_t>(tileX) << 20) | static_cast<uint64_t>(tileY);
 
         // 1. Check for cache hit
         for (auto& tile : _tileCache) {
@@ -1364,7 +1365,7 @@ namespace MapEngine {
     LGFX_Sprite* findCachedRasterTile(int zoom, int tileX, int tileY) {
         if (!_isRasterCacheInitialized) return nullptr;
 
-        uint32_t tileHash = (static_cast<uint32_t>(zoom) << 28) | (static_cast<uint32_t>(tileX) << 14) | static_cast<uint32_t>(tileY);
+        uint64_t tileHash = (static_cast<uint64_t>(zoom) << 40) | (static_cast<uint64_t>(tileX) << 20) | static_cast<uint64_t>(tileY);
 
         for (auto& tile : _tileCache) {
             if (tile.isValid && tile.tileHash == tileHash) {
@@ -1508,7 +1509,25 @@ namespace MapEngine {
                     continue;
                 }
 
-                // --- Cache miss, load from SD ---
+                // --- Cache miss: region PMTiles archive first ---
+                if (MapPmTiles::isReady() &&
+                    xSemaphoreTake(spriteMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
+                    uint8_t* tileData = nullptr;
+                    size_t tileLength = 0;
+                    bool decoded = MapPmTiles::readTile(zoom, tileX, tileY, &tileData, &tileLength) &&
+                                   renderTileFromMemory(tileData, tileLength, *cacheSlot->sprite);
+                    xSemaphoreGive(spriteMutex);
+                    if (decoded) {
+                        blitTileToViewport(cacheSlot->sprite, offsetX, offsetY);
+                        snprintf(cacheSlot->filePath, sizeof(cacheSlot->filePath),
+                                 "pmtiles %d/%d/%d", zoom, tileX, tileY);
+                        cacheSlot->isValid = true;
+                        tilesLoaded++;
+                        continue;
+                    }
+                }
+
+                // --- Then the z/x/y folders on SD ---
                 char path[128];
                 bool found = false;
 
@@ -1572,6 +1591,23 @@ namespace MapEngine {
             return renderJPGRaster(path, map);
         }
         return false;
+    }
+
+    // Decodes a PNG tile already in memory (PMTiles archive). No SD access, so
+    // no spiMutex; the caller holds spriteMutex like for renderTile.
+    bool renderTileFromMemory(uint8_t* data, size_t length, LGFX_Sprite &map) {
+        if (!sharedPNG || !data || length == 0) return false;
+        targetSprite_ = &map;
+        bool success = false;
+        int rc = sharedPNG->openRAM(data, (int)length, pngDrawCallback);
+        if (rc == PNG_SUCCESS) {
+            success = (sharedPNG->decode(nullptr, 0) == PNG_SUCCESS);
+            sharedPNG->close();
+        } else {
+            ESP_LOGE(TAG, "PNG openRAM failed rc=%d (%u bytes)", rc, (unsigned)length);
+        }
+        targetSprite_ = nullptr;
+        return success;
     }
 
 }
