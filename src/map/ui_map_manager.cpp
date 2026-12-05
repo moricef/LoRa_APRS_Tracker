@@ -397,8 +397,9 @@ void create_map_screen() {
     ESP_LOGI(TAG, "Regions discovered - Maps: '%s', VectMaps: %d region(s)",
                   map_current_region.c_str(), navRegionCount);
 
-    // Load Unicode font for map labels (VLW from SD)
-    MapEngine::loadMapFont();
+    // Unicode font for vector map labels (VLW from SD, ~105 KB PSRAM): only
+    // the NAV renderer uses it, so it is not loaded without a NAV region.
+    if (navRegionCount > 0) MapEngine::loadMapFont();
 
     // Clean up old station buttons if screen is being recreated
     MapRender::cleanup_station_buttons();

@@ -22,8 +22,8 @@
 class PNG;
 class JPEGDEC;
 
-// Tile cache size (for raster tiles)
-#define RASTER_TILE_CACHE_SIZE 16
+// Tile cache size (for raster tiles, 128 KB PSRAM each)
+#define RASTER_TILE_CACHE_SIZE 20
 
 namespace MapEngine {
     extern PNG* sharedPNG;
