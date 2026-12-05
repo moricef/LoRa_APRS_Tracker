@@ -31,6 +31,7 @@
 #include "map_state.h"
 #include "map_tiles.h"
 #include "map_pmtiles.h"
+#include "map_tile_fetch.h"
 #include "map_render.h"
 #include "map_input.h"
 #include "configuration.h"
@@ -154,6 +155,12 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
         canvasY -= navSubTileY;
 
         lv_obj_set_pos(map_canvas, canvasX, canvasY);
+    }
+
+    // Tiles downloaded over Wi-Fi since the last frame: redraw to show them
+    if (!isScrollingMap && !redraw_in_progress && !navRenderPending &&
+        MapTileFetch::takeNewTiles()) {
+        UIMapManager::redraw_map_canvas();
     }
 
     // 2. Periodic station refresh (received stations every ~10s OR own station moved)
@@ -364,19 +371,18 @@ void create_map_screen() {
     MapTiles::discoverAndSetMapRegion();
 
     // Raster PMTiles archive of the region: its zoom range replaces the fixed
-    // raster table, and its header center is the fallback default position.
+    // raster table, and its header center is the default position.
+    float archiveLat, archiveLon;
     if (MapPmTiles::open(map_current_region.c_str())) {
         MapTiles::switchToRasterZoomTable();
-        float archiveLat, archiveLon;
-        if (defaultLat == 0.0f && defaultLon == 0.0f &&
-            MapPmTiles::center(&archiveLat, &archiveLon)) {
-            defaultLat = archiveLat;
-            defaultLon = archiveLon;
-        }
     }
-
-    // Scan raster Z6 to determine default position from tile coverage
-    MapTiles::discoverDefaultPosition();
+    if (MapPmTiles::center(&archiveLat, &archiveLon)) {
+        defaultLat = archiveLat;
+        defaultLon = archiveLon;
+    } else {
+        // No archive center: scan raster Z6 to determine default position from tile coverage
+        MapTiles::discoverDefaultPosition();
+    }
 
     // Use tile-derived default if no GPS and no prior position
     if (map_center_lat == 0.0f && map_center_lon == 0.0f &&

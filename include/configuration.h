@@ -66,6 +66,7 @@ public:
     bool    ecoMode;
     int     timeout;
     bool    turn180;
+    String  tileUrl;        // map tiles over Wi-Fi, {z}/{x}/{y} template; empty = off
 };
 
 class GPSConfig {

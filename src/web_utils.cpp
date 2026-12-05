@@ -307,6 +307,7 @@ namespace WEB_Utils {
         Config.display.timeout                  = getParamIntSafe("display.timeout", Config.display.timeout);
         Config.display.turn180                  = request->hasParam("display.turn180", true);
         Config.display.showSymbol               = request->hasParam("display.showSymbol", true);
+        Config.display.tileUrl                  = getParamStringSafe("display.tileUrl", Config.display.tileUrl);
 
         //  Bluetooth
         Config.bluetooth.active                 = request->hasParam("bluetooth.active", true);

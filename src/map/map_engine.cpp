@@ -5,6 +5,7 @@
 
 #include "map_engine.h"
 #include "map_pmtiles.h"
+#include "map_tile_fetch.h"
 #include "map_internal.h"
 #include "ui_map_manager.h"
 #include "sd_logger.h"
@@ -682,6 +683,13 @@ namespace MapEngine {
             cachedTile.isValid = false;
         }
         _rasterCacheAccessCounter = 0;
+
+        // Vector (NAV) buffers only when a NAV region exists (~230 KB PSRAM).
+        if (MapState::navRegionCount == 0) {
+            ESP_LOGI(TAG, "Cache %d raster tiles, no NAV region: NAV buffers not reserved",
+                          RASTER_TILE_CACHE_SIZE);
+            return;
+        }
 
         // Pre-reserve AEL, projection, and feature index buffers in PSRAM
         edgePool.reserve(1024);
@@ -1546,7 +1554,11 @@ namespace MapEngine {
                     xSemaphoreGiveRecursive(spiMutex);
                 }
 
-                if (!found) continue;
+                if (!found) {
+                    // Neither archive nor folders: download it if Wi-Fi is up
+                    MapTileFetch::request(region, zoom, tileX, tileY);
+                    continue;
+                }
 
                 // Decode tile into the sprite provided by the cache slot
                 LGFX_Sprite* tileSprite = cacheSlot->sprite;
