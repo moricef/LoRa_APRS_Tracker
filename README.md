@@ -6,7 +6,7 @@
 
 **ESP32-S3 LoRa APRS tracker with modern touchscreen interface for Lilygo T-Deck Plus and CrowPanel Advance 3.5", plus classic OLED tracker for T-Beam V1.2**
 
-This is a fork of [CA2RXU's LoRa APRS Tracker](https://github.com/richonguzman/LoRa_APRS_Tracker) (original README kept in [README_CA2RXU.md](README_CA2RXU.md)) featuring a complete LVGL-based touchscreen interface with vector map rendering (NAV format compatible with [IceNav-v3](https://github.com/jgauchia/IceNav-v3)), LovyanGFX graphics library for enhanced performance, advanced APRS messaging, and optimized memory management.
+This is a fork of [CA2RXU's LoRa APRS Tracker](https://github.com/richonguzman/LoRa_APRS_Tracker) (original README kept in [README_CA2RXU.md](README_CA2RXU.md)) featuring a complete LVGL-based touchscreen interface with a raster map (offline PMTiles archive or tile folders, online OpenStreetMap tiles over Wi-Fi), LovyanGFX graphics library for enhanced performance, advanced APRS messaging, and optimized memory management.
 
 ## Support this project
 
@@ -16,15 +16,23 @@ This fork is based on the work of [CA2RXU](https://github.com/richonguzman/LoRa_
 
 ## Screenshots
 
-|<img src="docs/t-deck_dashboard.png" width="220">|<img src="docs/tdeck_vector_map.png" width="220">|<img src="docs/tdeck_messaging_conversation.png" width="220">|
+|<img src="docs/t-deck_dashboard.png" width="220">|<img src="docs/tdeck_raster_map.png" width="220">|<img src="docs/tdeck_messaging_conversation.png" width="220">|
 |:-:|:-:|:-:|
-| **Dashboard** | **Vector Map** | **Messaging** |
+| **Dashboard** | **Map with activity halos** | **Messaging** |
 |<img src="docs/tdeck_messaging_frames.png" width="220">|<img src="docs/tdeck_gnss.png" width="220">|<img src="docs/tdeck_lora_profiles.png" width="220">|
 | **Frames** | **GNSS** | **LoRa Profiles** |
 
 > *Screenshots taken on a T-Deck Plus.*
 
 ---
+## What's New in v2.13.0+dev (development build)
+- **Raster map only** - Vector maps (VectMaps, NPK) are no longer read. The map code is about 2,000 lines smaller and the memory it used now goes to the raster tile cache.
+- **PMTiles archive** - A whole region fits in one file, `/LoRa_Tracker/Maps/REGION/REGION.pmtiles`, with every zoom level it contains (for example Z4 to Z17).
+- **Tiles over Wi-Fi** - Missing tiles are downloaded from OpenStreetMap when Wi-Fi is on, shown at once, then kept on the SD card in `/LoRa_Tracker/Maps/Online` for offline use. The tile server address is set in the web configuration (Display); leave it empty to disable downloads.
+- **Activity halos** - Coloured halos show how active each heard station is (see [Activity halos](#activity-halos) below).
+- **Wi-Fi switches itself off** - Station Wi-Fi turns off after 5 minutes without a network or 15 minutes unused, so a forgotten Wi-Fi does not drain the battery.
+- **Start position** - Without a GPS fix the map opens on the last known position, then on the first heard station.
+
 ## What's New in v2.11.3
 - **Readable "no map" message** - Without maps on the SD card, the map screen drew its message mostly off the left edge of the screen. It is now centred and gives both paths: `/LoRa_Tracker/VectMaps/REGION/` for vector maps and `/LoRa_Tracker/Maps/REGION/z/x/y.png` for raster tiles.
 - **Wiki link** - The web flasher pages now link the user guide.
@@ -132,21 +140,36 @@ This fork is based on the work of [CA2RXU](https://github.com/richonguzman/LoRa_
 - Full-color touchscreen UI (320x240) with LVGL 8.4
 - **LovyanGFX** graphics library (replaces TFT_eSPI for better performance)
 - Dashboard with real-time GPS, LoRa, WiFi, battery status
-- Interactive map with dual rendering (raster/vector)
+- Interactive raster map, offline or online
 - APRS messaging with conversation view
 - Touch-friendly configuration screens
 - Physical QWERTY keyboard support
 
 ### Map System
-- **Raster mode**: JPEG/PNG tiles (OpenStreetMap format)
-  - Zoom levels: 8, 10, 12, 14, 16, 18 (step 2)
-- **Vector mode**: NAV binary format (IceNav-v3 compatible)
-  - Zoom levels: 8 to 18 (step 1)
-  - Sub-pixel precision rendering
-  - Dynamic background color from tiles
+- **Raster tiles** (OpenStreetMap layout), looked for in this order:
+  1. a PMTiles archive `/LoRa_Tracker/Maps/REGION/REGION.pmtiles` (the archive must have the same name as its folder); every zoom level of the archive is available
+  2. PNG or JPEG files `/LoRa_Tracker/Maps/REGION/z/x/y.png`
+  3. tiles already downloaded, in `/LoRa_Tracker/Maps/Online/z/x/y.png`
+  4. a download from the tile server when Wi-Fi is connected
+- Without an archive, the zoom levels are 6, 7, 8, 10, 12 and 14
 - APRS station display with symbols (primary/alternate tables)
-- Label rendering with anti-collision detection
+- Activity halos around heard stations
 - GPS tracking with auto-follow and manual pan
+
+### Activity halos
+Each station heard on the radio is drawn with a coloured halo around its symbol. The colour tells how many position packets were received from that station since the tracker was switched on:
+
+| Colour | Packets heard |
+|:-:|:-:|
+| Blue | 1 |
+| Cyan | about 3 |
+| Green | about 7 |
+| Yellow | about 20 |
+| Red | 50 or more |
+
+A red halo is therefore a station heard often (a fixed digipeater or iGate in range, for example), and a blue halo a station heard once. The halo does not show signal strength or distance. Small pale blue dots mark the earlier positions of moving stations. Where two halos overlap, the more active station is shown. The counters start again at zero at each power-on, so all halos are blue just after boot.
+
+The halo is about one and a quarter times the size of the symbol (30 pixels up to zoom 10, 40 pixels from zoom 12). It can be switched off in the web configuration (Display, "Activity heat layer on the map"). The idea and colour ramp come from [platy-aprs](https://github.com/oumike/platy-aprs).
 
 ### APRS & Messaging
 - Full LoRa APRS support (433MHz)
@@ -173,7 +196,7 @@ This fork is based on the work of [CA2RXU](https://github.com/richonguzman/LoRa_
 
 You will find details about:
 - Installation and first boot (Web Flasher / PlatformIO)
-- SD card preparation and raster/vector map tiles
+- SD card preparation and map tiles (the development build is described on the page [devel raster map](https://github.com/moricef/LoRa_APRS_Tracker/wiki/devel-raster-map))
 - Messaging and UI operation
 - Advanced settings
 
@@ -186,13 +209,13 @@ You will find details about:
 - Synchronous tile rendering (decode + copy + cache)
 - RGB565 byte-swap for correct LVGL colors
 - Persistent viewport sprite (no fragmentation)
-- LRU cache for raster and vector tiles
+- LRU cache for decoded raster tiles, last downloaded tiles kept in PSRAM
 - Negative cache to avoid repeated SD scans
 
 **Power Management**:
 - Display: configurable ECO timeout
 - T-Deck screen lock: when ECO Mode turns the screen off, touch and keyboard are ignored until **Q** then **Space** are pressed within one second
-- WiFi: periodic sleep
+- WiFi: off at boot, switches itself off after 5 min without network or 15 min unused
 - BLE: auto-disable after 5 min
 - GPS: sleep between beacons
 
