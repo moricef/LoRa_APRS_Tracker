@@ -1,5 +1,5 @@
 /* Map rendering engine for T-Deck Plus
- * Handles vector tile parsing, rendering, and caching.
+ * Raster tile decoding, viewport compositing and caching.
  */
 #ifdef USE_LVGL_UI
 
@@ -21,9 +21,7 @@ extern Configuration Config;
 #include <PNGdec.h>
 #include "storage_utils.h"
 #include "shared_spi_guard.h"
-#include "OpenSansBold6pt7b.h"
 #include <sys/stat.h>
-#include <dirent.h>
 #include <esp_task_wdt.h>
 #include <freertos/idf_additions.h>
 #include <algorithm>
@@ -40,18 +38,14 @@ namespace MapEngine {
 
     const char* TAG_ENGINE = TAG;
 
-    // VLW Unicode font for map labels
-    lgfx::VLWfont vlwFont;
-    bool vlwFontLoaded = false;
-
     // Handles for the asynchronous rendering system
     QueueHandle_t mapRenderQueue = nullptr;
     SemaphoreHandle_t spriteMutex = nullptr;
     static TaskHandle_t mapRenderTaskHandle = nullptr;
     static lv_obj_t* canvas_to_invalidate_ = nullptr;
 
-    // Render lock: held for the entire renderNavViewport() duration.
-    // clearTileCache/closeAllNpkSlots defer when this is held.
+    // Render lock: held for the entire renderRasterViewport() duration.
+    // clearTileCache defers when this is held.
     SemaphoreHandle_t renderLock = nullptr;
     volatile bool renderActive_ = false;
     static volatile bool renderPending_ = false;   // Request queued, not yet started
@@ -59,116 +53,12 @@ namespace MapEngine {
 
     bool isRenderActive() { return renderActive_ || renderPending_; }
 
-    // Async NAV rendering
+    // Async viewport rendering
     EventGroupHandle_t mapEventGroup = nullptr;
-    QueueHandle_t navRenderQueue = nullptr;
+    QueueHandle_t viewportRenderQueue = nullptr;
     volatile int lastRenderedTileX = 0;
     volatile int lastRenderedTileY = 0;
     volatile uint8_t lastRenderedZoom = 0;
-
-    // Vectors for AEL polygon filler (PSRAM to preserve DRAM)
-    std::vector<UIMapManager::Edge, PSRAMAllocator<UIMapManager::Edge>> edgePool;
-    std::vector<int, PSRAMAllocator<int>> edgeBuckets;
-
-    // Vectors for coordinate projection (PSRAM, pre-reserved)
-    std::vector<int, PSRAMAllocator<int>> proj32X;
-    std::vector<int, PSRAMAllocator<int>> proj32Y;
-
-    // Decoded coords buffer for Delta+ZigZag+VarInt features (PSRAM, reused per feature)
-    std::vector<int16_t, PSRAMAllocator<int16_t>> decodedCoords;
-
-    // npkRowBuf: PSRAM buffer for full index-row reads (allocated in initTileCache).
-    // Declared here (before initTileCache) so the function can see the symbol.
-    // Capacity 8192 covers Z16/Z17 dense rows; avoids on-disk binary-search fallback.
-    static UIMapManager::Npk2IndexEntry* npkRowBuf    = nullptr;
-    static uint32_t                      npkRowBufCap = 0;
-
-    // Waterway label buffers (PSRAM, allocated/freed with render task)
-    int*   wlScreenX = nullptr;
-    int*   wlScreenY = nullptr;
-    float* wlArcLen  = nullptr;
-
-    // Reusable glyph sprite for curvilinear labels (avoids alloc/free per character)
-    LGFX_Sprite* glyphSprite = nullptr;
-    int glyphSpriteW = 0, glyphSpriteH = 0;
-
-    // --- VarInt decoding (protobuf-style LEB128) ---
-    uint32_t readVarInt(const uint8_t* buf, uint32_t& offset, uint32_t limit) {
-        uint32_t result = 0;
-        uint32_t shift = 0;
-        while (offset < limit) {
-            uint8_t b = buf[offset++];
-            result |= (uint32_t)(b & 0x7F) << shift;
-            if ((b & 0x80) == 0) return result;
-            shift += 7;
-            if (shift >= 35) break;  // overflow protection
-        }
-        return result;
-    }
-
-    int16_t zigzagDecode(uint32_t n) {
-        return (int16_t)((n >> 1) ^ -(int32_t)(n & 1));
-    }
-
-    // Decode Delta+ZigZag+VarInt coords into decodedCoords[].
-    // For polygons: reads ringCount + ringEnds from end of payload.
-    // Returns false if data is truncated.
-    bool decodeFeatureCoords(const uint8_t* payload, uint16_t coordCount,
-                                     uint16_t payloadSize, uint8_t geomType,
-                                     DecodedFeature& out) {
-        out.coordsIdx = decodedCoords.size();
-        out.ringCount = 0;
-        out.ringEnds = nullptr;
-
-        // Ring data (polygons) is handled after decoding coords below
-
-        // Decode delta+zigzag+varint coords
-        uint32_t offset = 0;
-        int16_t prevX = 0, prevY = 0;
-
-        // Reserve space
-        size_t needed = out.coordsIdx + coordCount * 2;
-        if (decodedCoords.capacity() < needed) {
-            decodedCoords.reserve(needed + 256);
-        }
-        decodedCoords.resize(needed);
-
-        for (uint16_t i = 0; i < coordCount; i++) {
-            if (offset >= payloadSize) return false;
-            uint32_t rawX = readVarInt(payload, offset, payloadSize);
-            if (offset >= payloadSize && i < coordCount - 1) return false;
-            uint32_t rawY = readVarInt(payload, offset, payloadSize);
-
-            int16_t dx = zigzagDecode(rawX);
-            int16_t dy = zigzagDecode(rawY);
-            int16_t x = prevX + dx;
-            int16_t y = prevY + dy;
-
-            decodedCoords[out.coordsIdx + i * 2]     = x;
-            decodedCoords[out.coordsIdx + i * 2 + 1] = y;
-
-            prevX = x;
-            prevY = y;
-        }
-
-        // For polygons: read ring data from remaining bytes after varint coords
-        if (geomType == 3) {
-            uint32_t remaining = payloadSize - offset;
-            if (remaining >= 2) {
-                uint16_t ringCount;
-                memcpy(&ringCount, payload + offset, 2);
-                if (remaining >= 2 + ringCount * 2) {
-                    out.ringCount = ringCount;
-                    out.ringEnds = (uint16_t*)(const_cast<uint8_t*>(payload) + offset + 2);
-                }
-            }
-        }
-
-        return true;
-    }
-
-    // 16 priority layers (dispatch by getPriority() low nibble)
-    std::vector<FeatureRef, PSRAMAllocator<FeatureRef>> globalLayers[16];
 
     // --- RASTER TILE CACHE (STATIC POOL) ---
     static LGFX_Sprite* _tileSpritePool[RASTER_TILE_CACHE_SIZE] = {nullptr};
@@ -176,20 +66,7 @@ namespace MapEngine {
     static bool _isRasterCacheInitialized = false;
     static uint32_t _rasterCacheAccessCounter = 0;
 
-    // --- NAV POOL ---
-    #define NAV_POOL_SLOT_SIZE 524288 // 512KB — Z9 tiles range 290-500KB
-    #define NAV_POOL_MAX_SLOTS 5
-
-    static uint8_t* _navPool[NAV_POOL_MAX_SLOTS] = {nullptr};
-    static bool _navPoolInUse[NAV_POOL_MAX_SLOTS] = {false};
-    static bool _navPoolActive = false;
     static LovyanGFX* _gfx = nullptr;
-
-    NpkSlot npkSlots[NPK_MAX_REGIONS];
-    static uint32_t npkAccessCounter = 0;
-
-    std::vector<NavCacheEntry> navCache;
-    uint32_t navCacheAccessCounter = 0;
 
     // LVGL async call to invalidate the map canvas from another thread
     static void invalidate_map_canvas_cb(void* user_data) {
@@ -327,20 +204,20 @@ namespace MapEngine {
         return success;
     }
 
-    // Background task on Core 0: handles raster tile decoding + async NAV viewport rendering
+    // Background task on Core 0: raster viewport compositing + single raster tile decoding
     static void mapRenderTask(void* param) {
         RenderRequest request;
-        NavRenderRequest navReq;
+        ViewportRenderRequest viewReq;
         ESP_LOGI(TAG, "Render task started on Core 0");
         esp_task_wdt_add(NULL);  // Subscribe this task to WDT (renderers call esp_task_wdt_reset())
 
         while (true) {
             esp_task_wdt_reset();
 
-            // Priority: NAV viewport requests (latest-wins — drain queue)
-            if (navRenderQueue && xQueueReceive(navRenderQueue, &navReq, 0) == pdTRUE) {
-                NavRenderRequest latest = navReq;
-                while (xQueueReceive(navRenderQueue, &latest, 0) == pdTRUE) {}
+            // Priority: viewport requests (latest-wins — drain queue)
+            if (viewportRenderQueue && xQueueReceive(viewportRenderQueue, &viewReq, 0) == pdTRUE) {
+                ViewportRenderRequest latest = viewReq;
+                while (xQueueReceive(viewportRenderQueue, &latest, 0) == pdTRUE) {}
 
                 renderPending_ = false;
 
@@ -351,35 +228,23 @@ namespace MapEngine {
                     clearTileCache();
                 }
 
-                xEventGroupClearBits(mapEventGroup, MAP_EVENT_NAV_DONE);
+                xEventGroupClearBits(mapEventGroup, MAP_EVENT_RENDER_DONE);
 
-                const char* regionPtrs[8];
-                for (int r = 0; r < latest.regionCount && r < 8; r++)
-                    regionPtrs[r] = latest.regions[r];
-
-                if (latest.isRaster) {
-                    ESP_LOGD(TAG, "Async raster render: Z%d (%.4f, %.4f)",
-                                  latest.zoom, latest.centerLat, latest.centerLon);
-                    SD_Logger::updateCrashContext("MAP_RASTER", latest.centerLat, latest.centerLon);
-                    renderRasterViewport(latest.centerLat, latest.centerLon, latest.zoom,
-                                         *latest.targetSprite, latest.regions[0]);
-                } else {
-                    ESP_LOGD(TAG, "Async NAV render: Z%d (%.4f, %.4f)",
-                                  latest.zoom, latest.centerLat, latest.centerLon);
-                    SD_Logger::updateCrashContext("MAP_NAV", latest.centerLat, latest.centerLon);
-                    renderNavViewport(latest.centerLat, latest.centerLon, latest.zoom,
-                                      *latest.targetSprite, regionPtrs, latest.regionCount);
-                }
+                ESP_LOGD(TAG, "Async raster render: Z%d (%.4f, %.4f)",
+                              latest.zoom, latest.centerLat, latest.centerLon);
+                SD_Logger::updateCrashContext("MAP_RASTER", latest.centerLat, latest.centerLon);
+                renderRasterViewport(latest.centerLat, latest.centerLon, latest.zoom,
+                                     *latest.targetSprite, latest.region);
                 SD_Logger::updateCrashContext("MAP_IDLE", latest.centerLat, latest.centerLon);
 
                 lastRenderedTileX = latest.centerTileX;
                 lastRenderedTileY = latest.centerTileY;
                 lastRenderedZoom = latest.zoom;
-                xEventGroupSetBits(mapEventGroup, MAP_EVENT_NAV_DONE);
+                xEventGroupSetBits(mapEventGroup, MAP_EVENT_RENDER_DONE);
                 continue;
             }
 
-            // Raster tile requests (50ms timeout to re-check NAV queue promptly)
+            // Raster tile requests (50ms timeout to re-check the viewport queue promptly)
             if (xQueueReceive(mapRenderQueue, &request, pdMS_TO_TICKS(50)) == pdTRUE) {
                 // Background loading for individual tiles (legacy path)
                 CachedTile* slot = getRasterCacheSlot(request.zoom, request.tileX, request.tileY);
@@ -419,9 +284,9 @@ namespace MapEngine {
             vQueueDelete(mapRenderQueue);
             mapRenderQueue = nullptr;
         }
-        if (navRenderQueue) {
-            vQueueDelete(navRenderQueue);
-            navRenderQueue = nullptr;
+        if (viewportRenderQueue) {
+            vQueueDelete(viewportRenderQueue);
+            viewportRenderQueue = nullptr;
         }
         if (mapEventGroup) {
             vEventGroupDelete(mapEventGroup);
@@ -431,20 +296,14 @@ namespace MapEngine {
             vSemaphoreDelete(spriteMutex);
             spriteMutex = nullptr;
         }
-        // Free waterway label buffers
-        if (glyphSprite) { glyphSprite->deleteSprite(); psram_delete(glyphSprite); glyphSprite = nullptr; }
-        glyphSpriteW = glyphSpriteH = 0;
-        heap_caps_free(wlScreenX); wlScreenX = nullptr;
-        heap_caps_free(wlScreenY); wlScreenY = nullptr;
-        heap_caps_free(wlArcLen);  wlArcLen  = nullptr;
         canvas_to_invalidate_ = nullptr;
         ESP_LOGI(TAG, "Render task stopped.");
     }
 
-    void enqueueNavRender(const NavRenderRequest& req) {
-        if (!navRenderQueue) return;
+    void enqueueViewportRender(const ViewportRenderRequest& req) {
+        if (!viewportRenderQueue) return;
         renderPending_ = true;
-        xQueueOverwrite(navRenderQueue, &req);
+        xQueueOverwrite(viewportRenderQueue, &req);
     }
 
     void startRenderTask(lv_obj_t* canvas_to_invalidate) {
@@ -459,22 +318,17 @@ namespace MapEngine {
         if (mapRenderQBuf) mapRenderQueue = xQueueCreateStatic(10, sizeof(RenderRequest), mapRenderQBuf, &mapRenderQStruct);
         else mapRenderQueue = xQueueCreate(10, sizeof(RenderRequest));
 
-        static uint8_t* navRenderQBuf = nullptr;
-        static StaticQueue_t navRenderQStruct;
-        if (!navRenderQBuf) navRenderQBuf = (uint8_t*)heap_caps_malloc(sizeof(NavRenderRequest), MALLOC_CAP_SPIRAM);
-        if (navRenderQBuf) navRenderQueue = xQueueCreateStatic(1, sizeof(NavRenderRequest), navRenderQBuf, &navRenderQStruct);
-        else navRenderQueue = xQueueCreate(1, sizeof(NavRenderRequest));
+        static uint8_t* viewRenderQBuf = nullptr;
+        static StaticQueue_t viewRenderQStruct;
+        if (!viewRenderQBuf) viewRenderQBuf = (uint8_t*)heap_caps_malloc(sizeof(ViewportRenderRequest), MALLOC_CAP_SPIRAM);
+        if (viewRenderQBuf) viewportRenderQueue = xQueueCreateStatic(1, sizeof(ViewportRenderRequest), viewRenderQBuf, &viewRenderQStruct);
+        else viewportRenderQueue = xQueueCreate(1, sizeof(ViewportRenderRequest));
         mapEventGroup = xEventGroupCreate();
-
-        // Allocate waterway label buffers in PSRAM (freed in stopRenderTask)
-        if (!wlScreenX) wlScreenX = (int*)heap_caps_malloc(WLABEL_MAX_PTS * sizeof(int), MALLOC_CAP_SPIRAM);
-        if (!wlScreenY) wlScreenY = (int*)heap_caps_malloc(WLABEL_MAX_PTS * sizeof(int), MALLOC_CAP_SPIRAM);
-        if (!wlArcLen)  wlArcLen  = (float*)heap_caps_malloc(WLABEL_MAX_PTS * sizeof(float), MALLOC_CAP_SPIRAM);
 
         xTaskCreatePinnedToCoreWithCaps(
             mapRenderTask,
             "MapRender",
-            16384,  // Increased for feature index + sort + AEL
+            16384,  // PNG/JPEG decoding
             NULL,
             1, // Low priority
             &mapRenderTaskHandle,
@@ -483,166 +337,7 @@ namespace MapEngine {
         );
     }
 
-    // Forward declarations (defined after shrinkProjectionBuffers / clearNavCache)
-    static void clearNavCache();
-    static void closeNpkSlot(int idx);
-    static void closeAllNpkSlots();
-    static void invalidateIdxRowCacheForSlot(int slotIdx);
-    static void invalidateAllIdxRowCache();
-
-    bool isNavPoolActive() {
-        return _navPoolActive;
-    }
-
-    void initNavPool() {
-        if (_navPoolActive) return;
-
-        if (renderLock) xSemaphoreTake(renderLock, portMAX_DELAY);
-
-        // 1. Free raster sprites
-        ESP_LOGI(TAG, "Freeing raster pool to allocate NAV pool");
-        for (int i = 0; i < RASTER_TILE_CACHE_SIZE; ++i) {
-            if (_tileSpritePool[i]) {
-                _tileSpritePool[i]->deleteSprite();
-                psram_delete(_tileSpritePool[i]);
-                _tileSpritePool[i] = nullptr;
-            }
-            if (i < (int)_tileCache.size()) {
-                _tileCache[i].sprite = nullptr;
-                _tileCache[i].isValid = false;
-            }
-        }
-        _isRasterCacheInitialized = false;
-
-        // 2. Allocate NAV slots
-        int allocated = 0;
-        for (int i = 0; i < NAV_POOL_MAX_SLOTS; ++i) {
-            if (!_navPool[i]) {
-                _navPool[i] = (uint8_t*)heap_caps_malloc(NAV_POOL_SLOT_SIZE, MALLOC_CAP_SPIRAM);
-                if (_navPool[i]) {
-                    allocated++;
-                } else {
-                    ESP_LOGW(TAG, "Failed to allocate NAV pool slot %d", i);
-                }
-            } else {
-                allocated++;
-            }
-            _navPoolInUse[i] = false;
-        }
-
-        _navPoolActive = true;
-        ESP_LOGI(TAG, "NAV pool initialized with %d slots (%dKB each)", allocated, NAV_POOL_SLOT_SIZE / 1024);
-
-        if (renderLock) xSemaphoreGive(renderLock);
-    }
-
-    void destroyNavPool() {
-        if (!_navPoolActive) return;
-
-        if (renderLock) xSemaphoreTake(renderLock, portMAX_DELAY);
-
-        ESP_LOGI(TAG, "Freeing NAV pool to restore raster pool");
-        // 1. Clear NAV cache completely to ensure all slots are marked free.
-        //    Chaque entree doit passer par releaseNavSlot AVANT que les slots du
-        //    pool ne soient liberes : un navCache.clear() nu perdait les blocs
-        //    alloues par la branche de secours ps_malloc de readNpkTileData
-        //    (pool sature ou tuile > NAV_POOL_SLOT_SIZE), dont le seul pointeur
-        //    disparaissait avec le vector. releaseNavSlot distingue les deux cas.
-        size_t leaked = 0;
-        for (auto& e : navCache) {
-            if (e.data) {
-                bool fromPool = false;
-                for (int i = 0; i < NAV_POOL_MAX_SLOTS; ++i) {
-                    if (_navPool[i] == e.data) { fromPool = true; break; }
-                }
-                if (!fromPool) leaked += e.size;
-                releaseNavSlot(e.data);
-                e.data = nullptr;
-            }
-        }
-        navCache.clear();
-        if (leaked) {
-            ESP_LOGI(TAG, "Released %u bytes of ps_malloc fallback tiles", (unsigned)leaked);
-        }
-
-        // 2. Free NAV slots
-        for (int i = 0; i < NAV_POOL_MAX_SLOTS; ++i) {
-            if (_navPool[i]) {
-                heap_caps_free(_navPool[i]);
-                _navPool[i] = nullptr;
-            }
-            _navPoolInUse[i] = false;
-        }
-        _navPoolActive = false;
-
-        // 3. Restore raster pool
-        if (_gfx) {
-            // Need to do this manually since initTileCache takes the lock again if we called it
-            ESP_LOGI(TAG, "Initializing static raster tile pool (%d sprites)...", RASTER_TILE_CACHE_SIZE);
-            for (int i = 0; i < RASTER_TILE_CACHE_SIZE; ++i) {
-                if (_tileSpritePool[i] == nullptr) {
-                    _tileSpritePool[i] = psram_new<LGFX_Sprite>(_gfx);
-                    if (!_tileSpritePool[i]) {
-                        ESP_LOGE(TAG, "Failed to allocate sprite %d in pool", i);
-                        continue;
-                    }
-                    _tileSpritePool[i]->setPsram(true);
-                    _tileSpritePool[i]->setColorDepth(16);
-                    if (!_tileSpritePool[i]->createSprite(MAP_TILE_SIZE, MAP_TILE_SIZE)) {
-                        ESP_LOGE(TAG, "Failed to create sprite %d in pool (PSRAM)", i);
-                        psram_delete(_tileSpritePool[i]);
-                        _tileSpritePool[i] = nullptr;
-                    }
-                }
-            }
-
-            _tileCache.resize(RASTER_TILE_CACHE_SIZE);
-            for (int i = 0; i < RASTER_TILE_CACHE_SIZE; ++i) {
-                _tileCache[i].sprite = _tileSpritePool[i];
-                _tileCache[i].isValid = false;
-            }
-            _isRasterCacheInitialized = true;
-            ESP_LOGI(TAG, "Raster tile pool initialized.");
-        } else {
-            ESP_LOGE(TAG, "Cannot restore raster pool: gfx pointer is null");
-        }
-
-        if (renderLock) xSemaphoreGive(renderLock);
-    }
-
-    uint8_t* acquireNavSlot(size_t needed) {
-        if (!_navPoolActive) return nullptr;
-        if (needed > NAV_POOL_SLOT_SIZE) {
-            ESP_LOGE(TAG, "Requested NAV tile size %d exceeds slot size %d", (int)needed, NAV_POOL_SLOT_SIZE);
-            return nullptr;
-        }
-
-        uint8_t* slot = nullptr;
-        for (int i = 0; i < NAV_POOL_MAX_SLOTS; ++i) {
-            if (_navPool[i] && !_navPoolInUse[i]) {
-                _navPoolInUse[i] = true;
-                slot = _navPool[i];
-                break;
-            }
-        }
-        return slot;
-    }
-
-    void releaseNavSlot(uint8_t* ptr) {
-        if (!ptr) return;
-
-        // Check if pointer belongs to the pool
-        for (int i = 0; i < NAV_POOL_MAX_SLOTS; ++i) {
-            if (_navPool[i] == ptr) {
-                _navPoolInUse[i] = false;
-                return;
-            }
-        }
-        // Not a pool pointer — was allocated via ps_malloc fallback
-        free(ptr);
-    }
-
-    // Initialize tile cache and pre-reserve render buffers
+    // Initialize the raster tile cache (static sprite pool, allocated once)
     void initTileCache(LovyanGFX* gfx) {
         if (!_gfx) _gfx = gfx;
 
@@ -687,36 +382,7 @@ namespace MapEngine {
         }
         _rasterCacheAccessCounter = 0;
 
-        // Vector (NAV) buffers only when a NAV region exists (~230 KB PSRAM).
-        if (MapState::navRegionCount == 0) {
-            ESP_LOGI(TAG, "Cache %d raster tiles, no NAV region: NAV buffers not reserved",
-                          RASTER_TILE_CACHE_SIZE);
-            return;
-        }
-
-        // Pre-reserve AEL, projection, and feature index buffers in PSRAM
-        edgePool.reserve(1024);
-        edgeBuckets.reserve(768);
-        proj32X.reserve(1024);
-        proj32Y.reserve(1024);
-        decodedCoords.reserve(4096);
-        for (int i = 0; i < 16; i++) globalLayers[i].reserve(256);
-        navCache.reserve(NAV_CACHE_SIZE);
-
-        ESP_LOGI(TAG, "Cache %d raster + %d NAV tiles, render buffers pre-reserved (PSRAM)",
-                      RASTER_TILE_CACHE_SIZE, NAV_CACHE_SIZE);
-
-        // Allocate npkRowBuf in PSRAM once — persists for the whole map session.
-        // 8192 entries covers Z16/Z17 dense index rows; frees ~24-32 KB DRAM
-        // that the old static array consumed.
-        if (!npkRowBuf) {
-            npkRowBuf    = (UIMapManager::Npk2IndexEntry*)
-                            heap_caps_malloc(8192 * sizeof(UIMapManager::Npk2IndexEntry),
-                                             MALLOC_CAP_SPIRAM);
-            npkRowBufCap = npkRowBuf ? 8192 : 0;
-            ESP_LOGI(TAG, "npkRowBuf: %u entries in %s",
-                          npkRowBufCap, npkRowBuf ? "PSRAM" : "FAILED (fallback to on-disk search)");
-        }
+        ESP_LOGI(TAG, "Cache %d raster tiles", RASTER_TILE_CACHE_SIZE);
     }
 
     void clearTileCache() {
@@ -731,8 +397,6 @@ namespace MapEngine {
             ESP_LOGW(TAG, "clearTileCache deferred (render lock held)");
             return;
         }
-        clearNavCache();
-        
         // Invalidate all raster tiles instead of deleting them
         if (_isRasterCacheInitialized) {
             for (auto& cachedTile : _tileCache) {
@@ -743,578 +407,6 @@ namespace MapEngine {
         }
 
         if (renderLock) xSemaphoreGive(renderLock);
-    }
-
-    // Shrink projection buffers to baseline capacity to prevent memory bloat
-    void shrinkProjectionBuffers() {
-        const size_t BASELINE_CAPACITY = 1024;
-        if (proj32X.capacity() > BASELINE_CAPACITY * 2) {
-            proj32X.clear();
-            proj32X.shrink_to_fit();
-            proj32X.reserve(BASELINE_CAPACITY);
-        }
-        if (proj32Y.capacity() > BASELINE_CAPACITY * 2) {
-            proj32Y.clear();
-            proj32Y.shrink_to_fit();
-            proj32Y.reserve(BASELINE_CAPACITY);
-        }
-        const size_t DECODED_BASELINE = 4096;
-        if (decodedCoords.capacity() > DECODED_BASELINE * 2) {
-            decodedCoords.clear();
-            decodedCoords.shrink_to_fit();
-            decodedCoords.reserve(DECODED_BASELINE);
-        }
-    }
-
-    // --- NAV raw data cache functions ---
-
-    int findNavCache(uint8_t regionIdx, uint8_t zoom, int tileX, int tileY) {
-        for (int i = 0; i < (int)navCache.size(); i++) {
-            if (navCache[i].regionIdx == regionIdx && navCache[i].zoom == zoom &&
-                navCache[i].tileX == tileX && navCache[i].tileY == tileY) return i;
-        }
-        return -1;
-    }
-
-    // Add a tile to the NAV cache — takes ownership of the data pointer
-    void addNavCache(uint8_t regionIdx, uint8_t zoom, int tileX, int tileY,
-                            uint8_t* data, size_t size,
-                            const std::vector<uint8_t*>* inUse) {
-        NavCacheEntry entry;
-        entry.data = data;
-        entry.size = size;
-        entry.tileX = tileX;
-        entry.tileY = tileY;
-        entry.regionIdx = regionIdx;
-        entry.zoom = zoom;
-        entry.lastAccess = ++navCacheAccessCounter;
-
-        if ((int)navCache.size() < NAV_CACHE_SIZE) {
-            navCache.push_back(entry);
-            return;
-        }
-        // Evict LRU entry, skipping any that are currently in use
-        int lruIdx = -1;
-        uint32_t lruMin = UINT32_MAX;
-        for (int i = 0; i < (int)navCache.size(); i++) {
-            if (navCache[i].lastAccess < lruMin) {
-                if (inUse) {
-                    bool used = false;
-                    for (const auto* p : *inUse) {
-                        if (p == navCache[i].data) { used = true; break; }
-                    }
-                    if (used) continue;
-                }
-                lruMin = navCache[i].lastAccess;
-                lruIdx = i;
-            }
-        }
-        if (lruIdx >= 0) {
-            if (isNavPoolActive()) releaseNavSlot(navCache[lruIdx].data);
-            else free(navCache[lruIdx].data);
-            navCache[lruIdx] = entry;
-        } else {
-            // All entries in use — grow beyond NAV_CACHE_SIZE to avoid data loss
-            navCache.push_back(entry);
-        }
-    }
-
-    // Returns the number of available NAV pool slots (or 0 if not active)
-    int getAvailableNavSlots() {
-        if (!_navPoolActive) return 0;
-        int count = 0;
-        for (int i = 0; i < NAV_POOL_MAX_SLOTS; ++i) {
-            if (_navPool[i] && !_navPoolInUse[i]) count++;
-        }
-        return count;
-    }
-
-    // Evict LRU navCache entries NOT referenced by inUse until largest free PSRAM
-    // block is >= needed bytes (or a NAV slot is available). Returns true if enough PSRAM/slots were freed.
-    bool evictUnusedNavCache(const std::vector<uint8_t*>& inUse, size_t needed) {
-        int evicted = 0;
-        while ((isNavPoolActive() ? (getAvailableNavSlots() == 0) : (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < needed))) {
-            int lruIdx = -1;
-            uint32_t lruMin = UINT32_MAX;
-            for (int i = 0; i < (int)navCache.size(); i++) {
-                if (navCache[i].lastAccess < lruMin) {
-                    bool used = false;
-                    for (const auto* p : inUse) {
-                        if (p == navCache[i].data) { used = true; break; }
-                    }
-                    if (!used) {
-                        lruMin = navCache[i].lastAccess;
-                        lruIdx = i;
-                    }
-                }
-            }
-            if (lruIdx < 0) break;  // Nothing left to evict
-            if (isNavPoolActive()) releaseNavSlot(navCache[lruIdx].data);
-            else free(navCache[lruIdx].data);
-            navCache.erase(navCache.begin() + lruIdx);
-            evicted++;
-        }
-        if (evicted > 0) {
-            ESP_LOGD(TAG, "Evicted %d unused entries, largest block: %u KB",
-                          evicted, (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
-        }
-        return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= needed;
-    }
-
-    static void clearNavCache() {
-        invalidateAllIdxRowCache();
-        closeAllNpkSlots();
-        for (auto& e : navCache) {
-            if (isNavPoolActive()) releaseNavSlot(e.data);
-            else free(e.data);
-        }
-        navCache.clear();
-        navCacheAccessCounter = 0;
-        ESP_LOGD(TAG, "NAV cache cleared");
-    }
-
-    // --- NPK2 pack file functions (multi-region slot system) ---
-
-    static void closeNpkSlot(int idx) {
-        invalidateIdxRowCacheForSlot(idx);
-        NpkSlot& s = npkSlots[idx];
-        if (s.yTable) {
-            heap_caps_free(s.yTable);
-            s.yTable = nullptr;
-        }
-        if (s.file) {
-            SharedSpiGuard spiGuard;
-            fclose(s.file);
-            s.file = nullptr;
-        }
-        memset(&s.header, 0, sizeof(s.header));
-        s.region[0] = '\0';
-        s.zoom = 255;
-        s.splitIdx = 0;
-        s.active = false;
-        s.lastAccess = 0;
-    }
-
-    static void closeAllNpkSlots() {
-        for (int i = 0; i < NPK_MAX_REGIONS; i++) {
-            closeNpkSlot(i);
-        }
-        npkAccessCounter = 0;
-    }
-
-    // Helper: allocate a slot (free or LRU-evicted), returns slot index
-    static int allocNpkSlot(const char* region, uint8_t zoom) {
-        // Find a free slot
-        int slotIdx = -1;
-        for (int i = 0; i < NPK_MAX_REGIONS; i++) {
-            if (!npkSlots[i].active) {
-                slotIdx = i;
-                break;
-            }
-        }
-        // No free slot → evict LRU
-        if (slotIdx < 0) {
-            slotIdx = 0;
-            uint32_t oldest = npkSlots[0].lastAccess;
-            for (int i = 1; i < NPK_MAX_REGIONS; i++) {
-                if (npkSlots[i].lastAccess < oldest) {
-                    oldest = npkSlots[i].lastAccess;
-                    slotIdx = i;
-                }
-            }
-            ESP_LOGD(TAG, "Evicting slot %d (%s/Z%d split%d) for %s/Z%d",
-                          slotIdx, npkSlots[slotIdx].region, npkSlots[slotIdx].zoom,
-                          npkSlots[slotIdx].splitIdx, region, zoom);
-            closeNpkSlot(slotIdx);
-        }
-        return slotIdx;
-    }
-
-    // Helper: open an NPK2 file into a slot, read header + Y-table. Returns slot pointer.
-    // Holds spiMutex for the entire open+read sequence to prevent SPI bus contention
-    // with display flush on Core 1 during async rendering.
-    static NpkSlot* openNpkFile(int slotIdx, const char* packPath, const char* region, uint8_t zoom, uint8_t splitIdx) {
-        NpkSlot& s = npkSlots[slotIdx];
-
-        // Mark slot as active (even on failure) to prevent repeated open attempts
-        auto markSlot = [&]() {
-            strncpy(s.region, region, sizeof(s.region) - 1);
-            s.region[sizeof(s.region) - 1] = '\0';
-            s.zoom = zoom;
-            s.splitIdx = splitIdx;
-            s.active = true;
-            s.lastAccess = ++npkAccessCounter;
-        };
-
-        if (spiMutex == NULL || xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(2000)) != pdTRUE) {
-            ESP_LOGE(TAG, "openNpkFile: failed to acquire spiMutex for %s", packPath);
-            markSlot();
-            return &s;
-        }
-
-        // All SD I/O within a single spiMutex hold
-        s.file = fopen(packPath, "rb");
-        if (!s.file) {
-            xSemaphoreGiveRecursive(spiMutex);
-            markSlot();
-            return &s;
-        }
-
-        // Read NPK2 header (25 bytes)
-        if (fread(&s.header, 1, sizeof(s.header), s.file) != sizeof(s.header) ||
-            memcmp(s.header.magic, "NPK2", 4) != 0) {
-            ESP_LOGE(TAG, "Invalid magic in %s (expected NPK2)", packPath);
-            fclose(s.file); s.file = nullptr;
-            xSemaphoreGiveRecursive(spiMutex);
-            markSlot();
-            return &s;
-        }
-
-        if (s.header.tile_count == 0 || s.header.y_max < s.header.y_min) {
-            ESP_LOGE(TAG, "Invalid header in %s (tiles=%u, y_min=%u, y_max=%u)",
-                          packPath, s.header.tile_count, s.header.y_min, s.header.y_max);
-            fclose(s.file); s.file = nullptr;
-            xSemaphoreGiveRecursive(spiMutex);
-            markSlot();
-            return &s;
-        }
-
-        // Load Y-table into PSRAM
-        uint32_t ySpan = s.header.y_max - s.header.y_min + 1;
-        size_t ytableSize = ySpan * sizeof(UIMapManager::Npk2YEntry);
-        s.yTable = (UIMapManager::Npk2YEntry*)heap_caps_malloc(ytableSize, MALLOC_CAP_SPIRAM);
-        if (!s.yTable) {
-            ESP_LOGE(TAG, "Failed to alloc Y-table (%u bytes)", (unsigned)ytableSize);
-            fclose(s.file); s.file = nullptr;
-            xSemaphoreGiveRecursive(spiMutex);
-            markSlot();
-            return &s;
-        }
-
-        fseek(s.file, s.header.ytable_offset, SEEK_SET);
-        if (fread(s.yTable, 1, ytableSize, s.file) != ytableSize) {
-            ESP_LOGE(TAG, "Failed to read Y-table from %s", packPath);
-            heap_caps_free(s.yTable);
-            s.yTable = nullptr;
-            fclose(s.file); s.file = nullptr;
-            xSemaphoreGiveRecursive(spiMutex);
-            markSlot();
-            return &s;
-        }
-
-        xSemaphoreGiveRecursive(spiMutex);
-        markSlot();
-        ESP_LOGI(TAG, "Opened pack: %s (%u tiles, Y %u-%u, Y-table %u bytes)",
-                      packPath, s.header.tile_count, s.header.y_min, s.header.y_max, (unsigned)ytableSize);
-        return &s;
-    }
-
-    // Open (or reuse) an NPK pack for a given region+zoom+tileY. Returns slot pointer or nullptr.
-    // tileY is used to select the correct split when the pack is split into multiple files.
-    NpkSlot* openNpkRegion(const char* region, uint8_t zoom, uint32_t tileY) {
-        // 1. Check for existing slot with same region+zoom that covers tileY
-        for (int i = 0; i < NPK_MAX_REGIONS; i++) {
-            if (npkSlots[i].active && npkSlots[i].zoom == zoom &&
-                strcmp(npkSlots[i].region, region) == 0) {
-                // Only return slots with valid yTable — failed opens must be retried
-                if (npkSlots[i].yTable &&
-                    tileY >= npkSlots[i].header.y_min && tileY <= npkSlots[i].header.y_max) {
-                    npkSlots[i].lastAccess = ++npkAccessCounter;
-                    return &npkSlots[i];
-                }
-            }
-        }
-
-        // 2. Allocate a slot
-        int slotIdx = allocNpkSlot(region, zoom);
-
-        // 3. Try single file first: Z{z}.nav
-        char packPath[128];
-        struct stat _st;
-        snprintf(packPath, sizeof(packPath), SD_MOUNT_POINT "/LoRa_Tracker/VectMaps/%s/Z%d.nav", region, zoom);
-
-        bool singleExists = false;
-        if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            singleExists = (stat(packPath, &_st) == 0);
-            xSemaphoreGiveRecursive(spiMutex);
-        }
-
-        if (singleExists) {
-            return openNpkFile(slotIdx, packPath, region, zoom, 0);
-        }
-
-        // 4. Single file absent → scan splits: Z{z}_0.nav, Z{z}_1.nav, ...
-        for (uint8_t si = 0; si < 16; si++) {
-            snprintf(packPath, sizeof(packPath), SD_MOUNT_POINT "/LoRa_Tracker/VectMaps/%s/Z%d_%d.nav", region, zoom, si);
-
-            bool splitExists = false;
-            if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                splitExists = (stat(packPath, &_st) == 0);
-                xSemaphoreGiveRecursive(spiMutex);
-            }
-
-            if (!splitExists) break;  // No more splits
-
-            // Read header to check Y-range without fully opening
-            UIMapManager::Npk2Header splitHeader;
-            bool headerOk = false;
-            if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                FILE* f = fopen(packPath, "rb");
-                if (f) {
-                    headerOk = (fread(&splitHeader, 1, sizeof(splitHeader), f) == sizeof(splitHeader) &&
-                                memcmp(splitHeader.magic, "NPK2", 4) == 0);
-                    fclose(f);
-                }
-                xSemaphoreGiveRecursive(spiMutex);
-            }
-
-            if (!headerOk) continue;
-
-            if (tileY >= splitHeader.y_min && tileY <= splitHeader.y_max) {
-                ESP_LOGD(TAG, "Split Z%d_%d.nav covers tileY=%u (Y %u-%u)",
-                              zoom, si, tileY, splitHeader.y_min, splitHeader.y_max);
-                return openNpkFile(slotIdx, packPath, region, zoom, si);
-            }
-        }
-
-        // 5. No file/split covers tileY — mark slot but leave yTable null
-        //    Step 1 will skip this slot (yTable check), allowing retry next render
-        ESP_LOGW(TAG, "No NAV pack for %s Z%d tileY=%u", region, zoom, tileY);
-        NpkSlot& s = npkSlots[slotIdx];
-        strncpy(s.region, region, sizeof(s.region) - 1);
-        s.region[sizeof(s.region) - 1] = '\0';
-        s.zoom = zoom;
-        s.splitIdx = 0;
-        s.active = true;
-        s.lastAccess = ++npkAccessCounter;
-        return &s;
-    }
-
-
-    // --- Index row cache in PSRAM (avoids re-reading the same Y-row from SD) ---
-    struct IndexRowCache {
-        UIMapManager::Npk2IndexEntry* entries;  // ps_malloc'd
-        uint32_t count;
-        uint8_t  slotIdx;     // which NpkSlot (0..NPK_MAX_REGIONS-1)
-        uint32_t rowY;
-        bool     valid;
-    };
-    #define IDX_ROW_CACHE_SIZE 12  // 6 Y values × 2 regions max
-    static IndexRowCache idxRowCache[IDX_ROW_CACHE_SIZE];
-    static int idxRowCacheNext = 0;  // round-robin insertion
-
-    static void invalidateIdxRowCacheForSlot(int slotIdx) {
-        for (int i = 0; i < IDX_ROW_CACHE_SIZE; i++) {
-            if (idxRowCache[i].valid && idxRowCache[i].slotIdx == (uint8_t)slotIdx) {
-                heap_caps_free(idxRowCache[i].entries);
-                idxRowCache[i].entries = nullptr;
-                idxRowCache[i].valid = false;
-            }
-        }
-    }
-
-    static void invalidateAllIdxRowCache() {
-        for (int i = 0; i < IDX_ROW_CACHE_SIZE; i++) {
-            if (idxRowCache[i].valid) {
-                heap_caps_free(idxRowCache[i].entries);
-                idxRowCache[i].entries = nullptr;
-                idxRowCache[i].valid = false;
-            }
-        }
-        idxRowCacheNext = 0;
-    }
-
-    // Find a tile in a single NPK slot (binary search in Y-table + index)
-    // Uses index row cache to avoid redundant SD reads for the same Y-row.
-    bool findNpkTileInSlot(NpkSlot* slot, uint32_t x, uint32_t y,
-                                   UIMapManager::Npk2IndexEntry* result) {
-        if (!slot || !slot->yTable || !slot->file) return false;
-
-        // Check Y range
-        if (y < slot->header.y_min || y > slot->header.y_max) return false;
-
-        const UIMapManager::Npk2YEntry& row = slot->yTable[y - slot->header.y_min];
-        if (row.idx_count == 0) return false;
-
-        // Determine slot index for cache key
-        int slotIdx = (int)(slot - npkSlots);
-
-        // --- Check index row cache ---
-        for (int i = 0; i < IDX_ROW_CACHE_SIZE; i++) {
-            if (idxRowCache[i].valid && idxRowCache[i].slotIdx == (uint8_t)slotIdx &&
-                idxRowCache[i].rowY == y) {
-                // Cache hit — binary search in cached entries
-                UIMapManager::Npk2IndexEntry* entries = idxRowCache[i].entries;
-                int lo = 0, hi = (int)idxRowCache[i].count - 1;
-                while (lo <= hi) {
-                    int mid = (lo + hi) / 2;
-                    if (entries[mid].x < x) lo = mid + 1;
-                    else if (entries[mid].x > x) hi = mid - 1;
-                    else { *result = entries[mid]; return true; }
-                }
-                return false;
-            }
-        }
-
-        // --- Cache miss — read from SD ---
-        uint32_t baseOff = slot->header.index_offset + row.idx_start * sizeof(UIMapManager::Npk2IndexEntry);
-        bool found = false;
-
-        if (npkRowBuf && row.idx_count <= npkRowBufCap) {
-            // Fast path: read entire row in one SD read, binary search in RAM
-            size_t readSize = row.idx_count * sizeof(UIMapManager::Npk2IndexEntry);
-            bool readOk = false;
-            if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                fseek(slot->file, baseOff, SEEK_SET);
-                readOk = (fread(npkRowBuf, 1, readSize, slot->file) == readSize);
-                xSemaphoreGiveRecursive(spiMutex);
-            }
-            if (!readOk) return false;
-
-            // Try to cache this row in PSRAM for reuse
-            size_t allocSize = row.idx_count * sizeof(UIMapManager::Npk2IndexEntry);
-            UIMapManager::Npk2IndexEntry* cached =
-                (UIMapManager::Npk2IndexEntry*)heap_caps_malloc(allocSize, MALLOC_CAP_SPIRAM);
-            if (cached) {
-                memcpy(cached, npkRowBuf, allocSize);
-                // Evict existing entry at round-robin position
-                IndexRowCache& slot_c = idxRowCache[idxRowCacheNext];
-                if (slot_c.valid) {
-                    heap_caps_free(slot_c.entries);
-                }
-                slot_c.entries = cached;
-                slot_c.count = row.idx_count;
-                slot_c.slotIdx = (uint8_t)slotIdx;
-                slot_c.rowY = y;
-                slot_c.valid = true;
-                idxRowCacheNext = (idxRowCacheNext + 1) % IDX_ROW_CACHE_SIZE;
-            }
-
-            // Binary search in npkRowBuf
-            int lo = 0, hi = (int)row.idx_count - 1;
-            while (lo <= hi) {
-                int mid = (lo + hi) / 2;
-                if (npkRowBuf[mid].x < x) lo = mid + 1;
-                else if (npkRowBuf[mid].x > x) hi = mid - 1;
-                else { *result = npkRowBuf[mid]; return true; }
-            }
-        } else {
-            // Fallback: binary search on disk for very large rows
-            if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                int lo = 0, hi = (int)row.idx_count - 1;
-                UIMapManager::Npk2IndexEntry e;
-                while (lo <= hi) {
-                    int mid = (lo + hi) / 2;
-                    fseek(slot->file, baseOff + mid * sizeof(UIMapManager::Npk2IndexEntry), SEEK_SET);
-                    if (fread(&e, 1, sizeof(e), slot->file) != sizeof(e)) break;
-                    if (e.x < x) lo = mid + 1;
-                    else if (e.x > x) hi = mid - 1;
-                    else { *result = e; found = true; break; }
-                }
-                xSemaphoreGiveRecursive(spiMutex);
-            }
-        }
-        return found;
-    }
-
-    bool readNpkTileData(NpkSlot* slot, const UIMapManager::Npk2IndexEntry* entry,
-                                 uint8_t** outData, size_t* outSize) {
-        if (!slot || !slot->file || !entry) return false;
-
-        if (isNavPoolActive()) {
-            *outData = acquireNavSlot(entry->size);
-            if (!*outData) {
-                // Pool exhausted or tile too large — fallback to ps_malloc
-                *outData = (uint8_t*)ps_malloc(entry->size);
-                if (*outData) {
-                    ESP_LOGW(TAG, "NAV pool fallback: ps_malloc %d bytes (slots full or tile > %dKB)",
-                             (int)entry->size, NAV_POOL_SLOT_SIZE / 1024);
-                }
-            }
-        } else {
-            *outData = (uint8_t*)ps_malloc(entry->size);
-        }
-        if (!*outData) return false;
-
-        bool ok = false;
-        if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            fseek(slot->file, entry->offset, SEEK_SET);
-            ok = (fread(*outData, 1, entry->size, slot->file) == entry->size);
-            xSemaphoreGiveRecursive(spiMutex);
-        }
-
-        if (!ok) {
-            releaseNavSlot(*outData);  // Handles both pool slots and ps_malloc fallback
-            *outData = nullptr;
-            return false;
-        }
-        *outSize = entry->size;
-        return true;
-    }
-
-
-    // Load VLW Unicode font for map labels from SD card
-    static uint8_t* vlwFontData = nullptr;
-    static lgfx::PointerWrapper vlwFontWrapper;  // Must outlive vlwFont (VLWfont keeps _fontData pointer)
-
-    bool loadMapFont() {
-        if (vlwFontLoaded) return true;
-
-        SharedSpiGuard spiGuard(pdMS_TO_TICKS(2000));
-        if (!spiGuard.acquired()) {
-            ESP_LOGW(TAG, "SPI bus busy, map font load deferred");
-            return false;
-        }
-
-        // Try 14pt first (better readability on 480×320), fallback to 12pt
-        char fontFullPath[128];
-        const char* fontRel = "/LoRa_Tracker/fonts/OpenSans-Bold-14.vlw";
-        snprintf(fontFullPath, sizeof(fontFullPath), SD_MOUNT_POINT "%s", fontRel);
-        struct stat fontSt;
-        if (stat(fontFullPath, &fontSt) != 0) {
-            fontRel = "/LoRa_Tracker/fonts/OpenSans-Bold-12.vlw";
-            snprintf(fontFullPath, sizeof(fontFullPath), SD_MOUNT_POINT "%s", fontRel);
-        }
-        if (stat(fontFullPath, &fontSt) != 0) {
-            ESP_LOGW(TAG, "VLW font not found: %s (will use fallback GFX font)", fontRel);
-            return false;
-        }
-
-        FILE* file = fopen(fontFullPath, "rb");
-        if (!file) {
-            ESP_LOGE(TAG, "Failed to open VLW font: %s", fontFullPath);
-            return false;
-        }
-
-        size_t fileSize = (size_t)fontSt.st_size;
-        vlwFontData = (uint8_t*)heap_caps_malloc(fileSize, MALLOC_CAP_SPIRAM);
-        if (!vlwFontData) {
-            ESP_LOGE(TAG, "Failed to allocate %d bytes in PSRAM for VLW font", fileSize);
-            fclose(file);
-            return false;
-        }
-
-        size_t bytesRead = fread(vlwFontData, 1, fileSize, file);
-        fclose(file);
-
-        if (bytesRead != fileSize) {
-            ESP_LOGE(TAG, "Failed to read VLW font: read %d/%d bytes", bytesRead, fileSize);
-            heap_caps_free(vlwFontData);
-            vlwFontData = nullptr;
-            return false;
-        }
-
-        vlwFontWrapper.set(vlwFontData, fileSize);
-        if (vlwFont.loadFont(&vlwFontWrapper)) {
-            vlwFontLoaded = true;
-            ESP_LOGI(TAG, "Loaded VLW font: %s (%d bytes in PSRAM)", fontFullPath, fileSize);
-            return true;
-        }
-
-        ESP_LOGE(TAG, "VLW font validation failed");
-        heap_caps_free(vlwFontData);
-        vlwFontData = nullptr;
-        return false;
     }
 
     CachedTile* getRasterCacheSlot(int zoom, int tileX, int tileY) {
@@ -1357,20 +449,6 @@ namespace MapEngine {
         lruIt->filePath[0] = '\0';
         
         return &(*lruIt);
-    }
-
-    // Proactively evict LRU items to ensure PSRAM is available.
-    // With static raster cache, this can only act on the NAV cache now.
-    bool ensurePSRAMAvailable(size_t needed) {
-        if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= needed) {
-            return true;
-        }
-        
-        // This function used to evict raster tiles. With a static pool, we can't free that memory.
-        // We log a warning that the raster cache is static and cannot be shrunk.
-        // The success of a subsequent allocation will depend on what else is in PSRAM (like the NAV cache).
-        ESP_LOGW(TAG, "ensurePSRAMAvailable: Raster cache is static. Cannot free %d bytes from it.", needed);
-        return heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= needed;
     }
 
     LGFX_Sprite* findCachedRasterTile(int zoom, int tileX, int tileY) {
@@ -1447,13 +525,12 @@ namespace MapEngine {
     // =========================================================================
     // Raster viewport compositing (runs on Core 0)
     // Loads 3×3 tile grid from cache/SD, composites into target sprite.
-    // Same pattern as renderNavViewport but for PNG/JPG tiles.
     // =========================================================================
     bool renderRasterViewport(float centerLat, float centerLon, uint8_t zoom,
                               LGFX_Sprite &map, const char* region) {
         if (!region) region = "";   // no region: archive and region folders skipped, Online still used
 
-        // Acquire render lock (same as NAV) — prevents clearTileCache during render
+        // Acquire render lock — prevents clearTileCache during render
         if (renderLock) xSemaphoreTake(renderLock, portMAX_DELAY);
         renderActive_ = true;
 
@@ -1628,9 +705,7 @@ namespace MapEngine {
         return tilesLoaded > 0;
     }
 
-    // renderNavViewport + fillPolygonGeneral → map_nav_render.cpp
-
-    // Public render dispatcher (raster only — NAV uses renderNavViewport)
+    // Decodes one raster tile file (PNG or JPG) into a tile sprite
     bool renderTile(const char* path, int16_t xOffset, int16_t yOffset, LGFX_Sprite &map, uint8_t zoom) {
         String pathStr(path);
         if (pathStr.endsWith(".png")) {

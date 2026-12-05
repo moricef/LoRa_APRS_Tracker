@@ -35,8 +35,6 @@ namespace MapTiles {
 
     void discoverDefaultPosition();
     void discoverAndSetMapRegion();
-    void discoverNavRegions();
-    bool regionContainsTile(const char* region, int zoom, int tileX, int tileY);
 
     // =========================================================================
     // Zoom table switch (aussi utile depuis map_input/map_render)

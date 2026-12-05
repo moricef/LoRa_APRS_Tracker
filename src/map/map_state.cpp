@@ -35,8 +35,6 @@ namespace MapState {
     float  defaultLat         = 0.0f;
     float  defaultLon         = 0.0f;
     String map_current_region = "";
-    String navRegions[NAV_MAX_REGIONS];
-    int    navRegionCount     = 0;
     bool   map_follow_gps     = true;
 
     // -------------------------------------------------------------------------
@@ -54,8 +52,6 @@ namespace MapState {
     bool    dragStarted    = false;
     int16_t offsetX        = 0;
     int16_t offsetY        = 0;
-    int16_t navSubTileX    = 0;
-    int16_t navSubTileY    = 0;
     float   velocityX      = 0.0f;
     float   velocityY      = 0.0f;
 
@@ -98,8 +94,7 @@ namespace MapState {
     // État rendu
     // -------------------------------------------------------------------------
     volatile bool redraw_in_progress = false;
-    volatile bool navModeActive      = false;
-    volatile bool navRenderPending   = false;
+    volatile bool viewportRenderPending = false;
     volatile bool mainThreadLoading  = false;
     volatile int8_t pendingZoom      = 0;      // +1 = zoom in queued, -1 = zoom out queued
 

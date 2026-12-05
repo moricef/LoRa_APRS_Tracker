@@ -37,8 +37,6 @@ namespace MapState {
     // -------------------------------------------------------------------------
     // Constantes zoom (définies ici, pas dans .cpp)
     // -------------------------------------------------------------------------
-    constexpr int nav_zooms[]    = {9, 10, 11, 12, 13, 14, 15, 16, 17};
-    constexpr int nav_zoom_count = sizeof(nav_zooms) / sizeof(nav_zooms[0]);
     constexpr int raster_zooms[]    = {6, 7, 8, 10, 12, 14};
     constexpr int raster_zoom_count = sizeof(raster_zooms) / sizeof(raster_zooms[0]);
 
@@ -59,10 +57,6 @@ namespace MapState {
     extern float  defaultLon;
     extern String map_current_region;
 
-    constexpr int NAV_MAX_REGIONS = 4;
-    extern String navRegions[NAV_MAX_REGIONS];
-    extern int    navRegionCount;
-
     extern bool map_follow_gps;
 
     // -------------------------------------------------------------------------
@@ -80,8 +74,6 @@ namespace MapState {
     extern bool    dragStarted;
     extern int16_t offsetX;
     extern int16_t offsetY;
-    extern int16_t navSubTileX;
-    extern int16_t navSubTileY;
     extern float   velocityX;
     extern float   velocityY;
 
@@ -142,8 +134,7 @@ namespace MapState {
     // État rendu (volatile : accès cross-core)
     // -------------------------------------------------------------------------
     extern volatile bool redraw_in_progress;
-    extern volatile bool navModeActive;
-    extern volatile bool navRenderPending;
+    extern volatile bool viewportRenderPending;   // viewport render queued or running on Core 0
     extern volatile bool mainThreadLoading;
     extern volatile int8_t pendingZoom;      // +1 = zoom in queued, -1 = zoom out queued
 

@@ -48,15 +48,11 @@ void tileToLatLon(int tileX, int tileY, int zoom, float* lat, float* lon);
  * @param centerLat Center latitude in degrees
  * @param centerLon Center longitude in degrees
  * @param zoom Zoom level (0..)
- * @param navModeActive Whether NAV (vector) mode is active
- * @param centerTileX Center tile X coordinate (for NAV mode)
- * @param centerTileY Center tile Y coordinate (for NAV mode)
  * @param[out] pixelX Pixel X coordinate
  * @param[out] pixelY Pixel Y coordinate
  */
-void latLonToPixel(float lat, float lon, float centerLat, float centerLon, 
-                   int zoom, bool navModeActive, int centerTileX, int centerTileY,
-                   int* pixelX, int* pixelY);
+void latLonToPixel(float lat, float lon, float centerLat, float centerLon,
+                   int zoom, int* pixelX, int* pixelY);
 
 /**
  * Shift map center by tile deltas
@@ -75,10 +71,8 @@ void shiftMapCenter(float centerLat, float centerLon, int zoom,
 
 /**
  * Convert canvas pixel coordinates back to latitude/longitude (inverse Mercator)
- * Works for both NAV and raster modes.
  */
-void pixelToLatLon(int pixelX, int pixelY, int zoom, bool navModeActive,
-                   int centerTileX, int centerTileY,
+void pixelToLatLon(int pixelX, int pixelY, int zoom,
                    float centerLat, float centerLon,
                    float* lat, float* lon);
 

@@ -148,13 +148,12 @@ namespace MapRender {
         // The rendered map may be shifted inside the viewport while panning.
         // Convert the pixel currently under the screen center, not merely the
         // last latitude/longitude used to render the backing sprite.
-        int visualCenterX = MAP_SPRITE_SIZE / 2 + offsetX + navSubTileX;
-        int visualCenterY = MAP_SPRITE_SIZE / 2 + offsetY + navSubTileY;
+        int visualCenterX = MAP_SPRITE_SIZE / 2 + offsetX;
+        int visualCenterY = MAP_SPRITE_SIZE / 2 + offsetY;
         float visualLat = map_center_lat;
         float visualLon = map_center_lon;
         MapMath::pixelToLatLon(visualCenterX, visualCenterY,
-                               map_current_zoom, navModeActive,
-                               centerTileX, centerTileY,
+                               map_current_zoom,
                                map_center_lat, map_center_lon,
                                &visualLat, &visualLon);
 
@@ -173,13 +172,9 @@ namespace MapRender {
 
         const int totalPixels = MAP_SPRITE_SIZE * MAP_SPRITE_SIZE;
 #if LV_COLOR_16_SWAP
-        if (!navModeActive) {
-            for (int i = 0; i < totalPixels; i++) {
-                uint16_t px = src[i];
-                dst[i] = (px >> 8) | (px << 8);
-            }
-        } else {
-            memcpy(dst, src, totalPixels * sizeof(uint16_t));
+        for (int i = 0; i < totalPixels; i++) {
+            uint16_t px = src[i];
+            dst[i] = (px >> 8) | (px << 8);
         }
 #else
         memcpy(dst, src, totalPixels * sizeof(uint16_t));
@@ -203,16 +198,12 @@ namespace MapRender {
         }
 
         if (MapEngine::mapEventGroup) {
-            xEventGroupClearBits(MapEngine::mapEventGroup, MAP_EVENT_NAV_DONE);
+            xEventGroupClearBits(MapEngine::mapEventGroup, MAP_EVENT_RENDER_DONE);
         }
 
-        navRenderPending = MapEngine::isRenderActive();
-        redraw_in_progress = navRenderPending;
+        viewportRenderPending = MapEngine::isRenderActive();
+        redraw_in_progress = viewportRenderPending;
         mainThreadLoading = false;
-
-        int16_t oldNavSubX = navSubTileX;
-        int16_t oldNavSubY = navSubTileY;
-        bool wasResetting = pendingResetPan;
 
         if (pendingResetPan) {
             offsetX = 0;
@@ -228,22 +219,6 @@ namespace MapRender {
         }
         centerTileX = MapEngine::lastRenderedTileX;
         centerTileY = MapEngine::lastRenderedTileY;
-
-        if (navModeActive) {
-            uint32_t scale = 1 << map_current_zoom;
-            navSubTileX = (int16_t)(((uint32_t)((map_center_lon + 180.0f) / 360.0f * scale * MAP_TILE_SIZE)) % MAP_TILE_SIZE) - MAP_TILE_SIZE / 2;
-            float latRad = map_center_lat * (float)M_PI / 180.0f;
-            float merc = logf(tanf(latRad) + 1.0f / cosf(latRad));
-            navSubTileY = (int16_t)(((uint32_t)((1.0f - merc / (float)M_PI) / 2.0f * scale * MAP_TILE_SIZE)) % MAP_TILE_SIZE) - MAP_TILE_SIZE / 2;
-        } else {
-            navSubTileX = 0;
-            navSubTileY = 0;
-        }
-
-        if (!wasResetting && navModeActive && MapEngine::lastRenderedZoom == (uint8_t)map_current_zoom) {
-            offsetX -= (navSubTileX - oldNavSubX);
-            offsetY -= (navSubTileY - oldNavSubY);
-        }
 
         if (map_title_label) {
             char title_text[32];
@@ -272,7 +247,7 @@ namespace MapRender {
         updateMapInfoLabel();
 
         lv_obj_invalidate(map_canvas);
-        if (navRenderPending) {
+        if (viewportRenderPending) {
             ESP_LOGV(TAG, "Viewport applied (Z%d) sprTile(%d,%d) offset(%d,%d) — Core 0 still active, keeping pending",
                           map_current_zoom, centerTileX, centerTileY, offsetX, offsetY);
         } else {
@@ -321,7 +296,7 @@ namespace MapRender {
         if (gpsFilter.getUiPosition(&uiLat, &uiLon)) {
             int myX, myY;
             MapMath::latLonToPixel(uiLat, uiLon,
-                          map_center_lat, map_center_lon, map_current_zoom, navModeActive, centerTileX, centerTileY, &myX, &myY);
+                          map_center_lat, map_center_lon, map_current_zoom, &myX, &myY);
             if (myX >= 0 && myX < MAP_SPRITE_SIZE && myY >= 0 && myY < MAP_SPRITE_SIZE) {
                 Beacon* currentBeacon = &Config.beacons[myBeaconsIndex];
                 char fullSymbol[32];
@@ -338,7 +313,7 @@ namespace MapRender {
             if (station && station->valid && station->latitude != 0.0f && station->longitude != 0.0f) {
                 int stX, stY;
                 MapMath::latLonToPixel(station->latitude, station->longitude,
-                              map_center_lat, map_center_lon, map_current_zoom, navModeActive, centerTileX, centerTileY, &stX, &stY);
+                              map_center_lat, map_center_lon, map_current_zoom, &stX, &stY);
                 if (stX >= 0 && stX < MAP_SPRITE_SIZE && stY >= 0 && stY < MAP_SPRITE_SIZE) {
                     drawStationOnCanvas(stX, stY, station->callsign.c_str(),
                                         station->symbol.c_str(), i);
@@ -369,7 +344,7 @@ namespace MapRender {
                 if ((now - station->trace[idx].time) > TRACE_TTL_MS) continue;
                 int px, py;
                 MapMath::latLonToPixel(station->trace[idx].lat, station->trace[idx].lon,
-                              map_center_lat, map_center_lon, map_current_zoom, navModeActive, centerTileX, centerTileY, &px, &py);
+                              map_center_lat, map_center_lon, map_current_zoom, &px, &py);
                 if (px < -MAP_SPRITE_SIZE || px > 2 * MAP_SPRITE_SIZE ||
                     py < -MAP_SPRITE_SIZE || py > 2 * MAP_SPRITE_SIZE) continue;
                 pts[validPts].x = px;
@@ -379,7 +354,7 @@ namespace MapRender {
 
             int cx, cy;
             MapMath::latLonToPixel(station->latitude, station->longitude,
-                          map_center_lat, map_center_lon, map_current_zoom, navModeActive, centerTileX, centerTileY, &cx, &cy);
+                          map_center_lat, map_center_lon, map_current_zoom, &cx, &cy);
             pts[validPts].x = cx;
             pts[validPts].y = cy;
             validPts++;
@@ -415,7 +390,7 @@ namespace MapRender {
             int x, y;
             MapMath::latLonToPixel(lat, lon,
                           map_center_lat, map_center_lon, map_current_zoom,
-                          navModeActive, centerTileX, centerTileY, &x, &y);
+                          &x, &y);
             if (minPixDist2 > 0 && validPts > 0) {
                 int dx = x - lastX, dy = y - lastY;
                 if (dx * dx + dy * dy < minPixDist2) return;
@@ -431,8 +406,7 @@ namespace MapRender {
         // Compute viewport bounds from sprite corners
         int corners[4][2] = { {0,0}, {MAP_SPRITE_SIZE,0}, {0,MAP_SPRITE_SIZE}, {MAP_SPRITE_SIZE,MAP_SPRITE_SIZE} };
         for (auto& c : corners) {
-            MapMath::pixelToLatLon(c[0], c[1], map_current_zoom, navModeActive,
-                          centerTileX, centerTileY,
+            MapMath::pixelToLatLon(c[0], c[1], map_current_zoom,
                           map_center_lat, map_center_lon,
                           &cornerLat, &cornerLon);
             if (cornerLat < minLat) minLat = cornerLat;
@@ -495,7 +469,7 @@ namespace MapRender {
             int cx, cy;
             MapMath::latLonToPixel(uiLat, uiLon,
                           map_center_lat, map_center_lon, map_current_zoom,
-                          navModeActive, centerTileX, centerTileY, &cx, &cy);
+                          &cx, &cy);
             trace_points[validPts++] = { (lv_coord_t)cx, (lv_coord_t)cy };
         }
 

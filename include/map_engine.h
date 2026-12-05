@@ -1,5 +1,5 @@
 /* Map rendering engine for T-Deck Plus
- * Handles vector tile parsing, rendering, and caching.
+ * Raster tile decoding, viewport compositing and caching.
  */
 #ifndef MAP_ENGINE_H
 #define MAP_ENGINE_H
@@ -17,7 +17,6 @@
 #include <freertos/semphr.h>
 #include <freertos/event_groups.h>
 #include <vector>
-#include "nav_types.h"
 
 class PNG;
 class JPEGDEC;
@@ -55,37 +54,34 @@ namespace MapEngine {
     extern SemaphoreHandle_t spriteMutex;
 
     // Render lock: protects the entire render cycle.
-    // Prevents clearTileCache / closeAllNpkSlots from running during render.
+    // Prevents clearTileCache from running during render.
     extern SemaphoreHandle_t renderLock;
 
-    // True when renderNavViewport is executing or queued (fast check without mutex)
+    // True when renderRasterViewport is executing or queued (fast check without mutex)
     bool isRenderActive();
 
-    // Async NAV rendering: EventGroup + request queue
-    #define MAP_EVENT_NAV_DONE  (1 << 0)
+    // Async viewport rendering: EventGroup + request queue
+    #define MAP_EVENT_RENDER_DONE  (1 << 0)
     extern EventGroupHandle_t mapEventGroup;
-    extern QueueHandle_t navRenderQueue;
+    extern QueueHandle_t viewportRenderQueue;
 
-    // Viewport render request (Core 1 → Core 0)
-    // Used for both NAV (vector) and raster (PNG/JPG) compositing
-    struct NavRenderRequest {
-        int   centerTileX;       // IceNav model: integer tile reference
+    // Viewport render request (Core 1 → Core 0), raster (PNG/JPG) compositing
+    struct ViewportRenderRequest {
+        int   centerTileX;       // integer tile reference
         int   centerTileY;
-        float centerLat;         // Derived from centerTileX/Y for the render engine
+        float centerLat;
         float centerLon;
         uint8_t zoom;
         LGFX_Sprite* targetSprite;
-        char regions[8][64];
-        int regionCount;
-        bool isRaster;           // true = raster compositing, false = NAV vector
+        char region[64];
     };
 
-    // Set by Core 0 before signaling MAP_EVENT_NAV_DONE — tells Core 1 which tile was rendered
+    // Set by Core 0 before signaling MAP_EVENT_RENDER_DONE — tells Core 1 which tile was rendered
     extern volatile int lastRenderedTileX;
     extern volatile int lastRenderedTileY;
     extern volatile uint8_t lastRenderedZoom;
 
-    void enqueueNavRender(const NavRenderRequest& req);
+    void enqueueViewportRender(const ViewportRenderRequest& req);
 
     // Raster viewport compositing (runs on Core 0)
     bool renderRasterViewport(float centerLat, float centerLon, uint8_t zoom,
@@ -96,10 +92,6 @@ namespace MapEngine {
     void stopRenderTask();
     void initTileCache(LovyanGFX* gfx);
     void clearTileCache();
-    void shrinkProjectionBuffers();
-    bool loadMapFont();
-    bool renderNavViewport(float centerLat, float centerLon, uint8_t zoom,
-                           LGFX_Sprite &map, const char** regions, int regionCount);
     bool renderTile(const char* path, int16_t xOffset, int16_t yOffset, LGFX_Sprite &map, uint8_t zoom = 0);
     bool renderTileFromMemory(uint8_t* data, size_t length, LGFX_Sprite &map);
 
@@ -107,16 +99,7 @@ namespace MapEngine {
     CachedTile* getRasterCacheSlot(int zoom, int tileX, int tileY);
     LGFX_Sprite* findCachedRasterTile(int zoom, int tileX, int tileY);
 
-    bool ensurePSRAMAvailable(size_t needed);
     void copySpriteToCanvasWithClip(lv_obj_t* canvas, LGFX_Sprite* sprite, int offsetX, int offsetY);
-
-    // --- NAV POOL API ---
-    void initNavPool();
-    void destroyNavPool();
-    uint8_t* acquireNavSlot(size_t needed);
-    void releaseNavSlot(uint8_t* ptr);
-    bool isNavPoolActive();
-    int getAvailableNavSlots();
 
     } // namespace MapEngine
 

@@ -36,7 +36,6 @@
 #include "map_coordinate_math.h"
 #include "storage_utils.h"
 #include "shared_spi_guard.h"
-#include "nav_types.h"
 #include "ui_map_manager.h"  // For spiMutex, MAP_TILE_SIZE, MAP_SPRITE_SIZE
 
 using namespace MapState;
@@ -165,7 +164,7 @@ static void tilePreloadTaskFunc(void* param) {
     TileRequest req;
 
     while (preloadTaskRunning) {
-        if (mainThreadLoading || navModeActive) {
+        if (mainThreadLoading) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
@@ -399,8 +398,6 @@ namespace MapTiles {
     }
 
     bool preloadTileToCache(int tileX, int tileY, int zoom) {
-        if (navModeActive) return false;
-
         MapEngine::CachedTile* cacheSlot = MapEngine::getRasterCacheSlot(zoom, tileX, tileY);
         if (cacheSlot->isValid) return true;
 
@@ -570,80 +567,6 @@ namespace MapTiles {
 
         if (map_current_region.isEmpty())
             ESP_LOGW(TAG, "No map region found on SD");
-    }
-
-    bool regionContainsTile(const char* region, int zoom, int tileX, int tileY) {
-        SharedSpiGuard spiGuard(pdMS_TO_TICKS(1000));
-        if (!spiGuard.acquired()) return false;
-
-        char path[128];
-        snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/VectMaps/%s/Z%d.nav", region, zoom);
-        FILE* f = fopen(path, "rb");
-        if (!f) return false;
-
-        UIMapManager::Npk2Header hdr;
-        if (fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
-            memcmp(hdr.magic, "NPK2", 4) != 0) {
-            fclose(f);
-            return false;
-        }
-        fclose(f);
-
-        uint32_t ty = (uint32_t)tileY;
-        return (ty >= hdr.y_min && ty <= hdr.y_max);
-    }
-
-    void discoverNavRegions() {
-        if (navRegionCount > 0) return;
-
-        ESP_LOGI(TAG, "Discovering NAV regions...");
-
-        const int checkZoom = 10;
-        int centerTX, centerTY;
-        MapMath::latLonToTile(map_center_lat, map_center_lon, checkZoom, &centerTX, &centerTY);
-
-        int gpsMatchIdx = -1;
-
-        if (spiMutex != NULL &&
-            xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-            if (STORAGE_Utils::isSDAvailable()) {
-                DIR* vectDir = opendir(SD_MOUNT_POINT "/LoRa_Tracker/VectMaps");
-                if (vectDir) {
-                    struct dirent* entry;
-                    while ((entry = readdir(vectDir)) != nullptr && navRegionCount < NAV_MAX_REGIONS) {
-                        if (entry->d_type == DT_DIR && entry->d_name[0] != '.') {
-                            String regionName(entry->d_name);
-                            navRegions[navRegionCount] = regionName;
-
-                            if (gpsMatchIdx < 0 &&
-                                regionContainsTile(regionName.c_str(),
-                                                   checkZoom, centerTX, centerTY)) {
-                                gpsMatchIdx = navRegionCount;
-                                ESP_LOGI(TAG, "NAV GPS match: %s (tile %d/%d Z%d)",
-                                              regionName.c_str(), centerTX, centerTY, checkZoom);
-                            } else {
-                                ESP_LOGI(TAG, "NAV region: %s", regionName.c_str());
-                            }
-                            navRegionCount++;
-                        }
-                    }
-                    closedir(vectDir);
-                }
-            }
-            xSemaphoreGiveRecursive(spiMutex);
-        }
-
-        if (gpsMatchIdx > 0) {
-            String tmp = navRegions[0];
-            navRegions[0] = navRegions[gpsMatchIdx];
-            navRegions[gpsMatchIdx] = tmp;
-        }
-
-        if (navRegionCount == 0)
-            ESP_LOGW(TAG, "No NAV region found on SD");
-        else
-            ESP_LOGI(TAG, "%d NAV region(s), primary: %s",
-                          navRegionCount, navRegions[0].c_str());
     }
 
     // -------------------------------------------------------------------------

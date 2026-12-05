@@ -30,31 +30,21 @@ void tileToLatLon(int tileX, int tileY, int zoom, float* lat, float* lon) {
     *lat = (float)(atan(sinh(n_rad)) * 180.0 / M_PI);
 }
 
-void latLonToPixel(float lat, float lon, float centerLat, float centerLon, 
-                   int zoom, bool navModeActive, int centerTileX, int centerTileY,
-                   int* pixelX, int* pixelY) {
+void latLonToPixel(float lat, float lon, float centerLat, float centerLon,
+                   int zoom, int* pixelX, int* pixelY) {
     double n = pow(2.0, zoom);
     double target_x_world = (lon + 180.0) / 360.0;
     double target_lat_rad = lat * M_PI / 180.0;
     double target_y_world = (1.0 - log(tan(target_lat_rad) + 1.0 / cos(target_lat_rad)) / M_PI) / 2.0;
 
-    if (navModeActive) {
-        // Fixed grid: world pixel relative to grid origin
-        const int8_t gridOffset = MAP_TILES_GRID / 2;
-        double grid_origin_wx = (double)(centerTileX - gridOffset) * MAP_TILE_SIZE;
-        double grid_origin_wy = (double)(centerTileY - gridOffset) * MAP_TILE_SIZE;
-        *pixelX = (int)(target_x_world * n * MAP_TILE_SIZE - grid_origin_wx);
-        *pixelY = (int)(target_y_world * n * MAP_TILE_SIZE - grid_origin_wy);
-    } else {
-        // Variable grid: delta from map center, offset by sprite center
-        double center_x_world = (centerLon + 180.0) / 360.0;
-        double center_lat_rad = centerLat * M_PI / 180.0;
-        double center_y_world = (1.0 - log(tan(center_lat_rad) + 1.0 / cos(center_lat_rad)) / M_PI) / 2.0;
-        double delta_x_px = (target_x_world - center_x_world) * n * MAP_TILE_SIZE;
-        double delta_y_px = (target_y_world - center_y_world) * n * MAP_TILE_SIZE;
-        *pixelX = (int)(MAP_SPRITE_SIZE / 2.0 + delta_x_px);
-        *pixelY = (int)(MAP_SPRITE_SIZE / 2.0 + delta_y_px);
-    }
+    // Variable grid: delta from map center, offset by sprite center
+    double center_x_world = (centerLon + 180.0) / 360.0;
+    double center_lat_rad = centerLat * M_PI / 180.0;
+    double center_y_world = (1.0 - log(tan(center_lat_rad) + 1.0 / cos(center_lat_rad)) / M_PI) / 2.0;
+    double delta_x_px = (target_x_world - center_x_world) * n * MAP_TILE_SIZE;
+    double delta_y_px = (target_y_world - center_y_world) * n * MAP_TILE_SIZE;
+    *pixelX = (int)(MAP_SPRITE_SIZE / 2.0 + delta_x_px);
+    *pixelY = (int)(MAP_SPRITE_SIZE / 2.0 + delta_y_px);
 }
 
 void shiftMapCenter(float centerLat, float centerLon, int zoom,
@@ -82,26 +72,16 @@ void shiftMapCenter(float centerLat, float centerLon, int zoom,
     *newLat = (float)(atan(sinh(n_rad)) * 180.0 / M_PI);
 }
 
-void pixelToLatLon(int pixelX, int pixelY, int zoom, bool navModeActive,
-                   int centerTileX, int centerTileY,
+void pixelToLatLon(int pixelX, int pixelY, int zoom,
                    float centerLat, float centerLon,
                    float* lat, float* lon) {
     double n = pow(2.0, zoom);
 
-    double x_world, y_world;
-    if (navModeActive) {
-        const int8_t gridOffset = MAP_TILES_GRID / 2;
-        double grid_origin_wx = (double)(centerTileX - gridOffset) * MAP_TILE_SIZE;
-        double grid_origin_wy = (double)(centerTileY - gridOffset) * MAP_TILE_SIZE;
-        x_world = (pixelX + grid_origin_wx) / (n * MAP_TILE_SIZE);
-        y_world = (pixelY + grid_origin_wy) / (n * MAP_TILE_SIZE);
-    } else {
-        double center_x_world = (centerLon + 180.0) / 360.0;
-        double center_lat_rad = centerLat * M_PI / 180.0;
-        double center_y_world = (1.0 - log(tan(center_lat_rad) + 1.0 / cos(center_lat_rad)) / M_PI) / 2.0;
-        x_world = center_x_world + (pixelX - MAP_SPRITE_SIZE / 2.0) / (n * MAP_TILE_SIZE);
-        y_world = center_y_world + (pixelY - MAP_SPRITE_SIZE / 2.0) / (n * MAP_TILE_SIZE);
-    }
+    double center_x_world = (centerLon + 180.0) / 360.0;
+    double center_lat_rad = centerLat * M_PI / 180.0;
+    double center_y_world = (1.0 - log(tan(center_lat_rad) + 1.0 / cos(center_lat_rad)) / M_PI) / 2.0;
+    double x_world = center_x_world + (pixelX - MAP_SPRITE_SIZE / 2.0) / (n * MAP_TILE_SIZE);
+    double y_world = center_y_world + (pixelY - MAP_SPRITE_SIZE / 2.0) / (n * MAP_TILE_SIZE);
 
     *lon = (float)(x_world * 360.0 - 180.0);
     double n_rad = M_PI * (1.0 - 2.0 * y_world);

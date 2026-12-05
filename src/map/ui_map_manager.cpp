@@ -26,7 +26,7 @@
 #include <freertos/task.h>
 
 #include "map_engine.h"
-#include "map_internal.h"
+#include "map_internal.h"   // psram_new / psram_delete
 #include "ui_map_manager.h"
 #include "map_state.h"
 #include "map_tiles.h"
@@ -57,7 +57,7 @@ using namespace MapState;
 // Forward declaration (timer_cb is defined before redraw_map_canvas)
 void redraw_map_canvas();
 
-#define MAP_REFRESH_INTERVAL 50  // 50ms (polls NAV_DONE + periodic station refresh)
+#define MAP_REFRESH_INTERVAL 50  // 50ms (polls RENDER_DONE + periodic station refresh)
 
 // =============================================================================
 // Public wrapper — add own trace point from external modules (e.g., station_utils)
@@ -81,9 +81,9 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
     if (!screen_map || lv_scr_act() != screen_map) return;
 
     // Check async render completion (finalize pending render — no SD access)
-    if (navRenderPending && MapEngine::mapEventGroup) {
+    if (viewportRenderPending && MapEngine::mapEventGroup) {
         EventBits_t bits = xEventGroupGetBits(MapEngine::mapEventGroup);
-        if (bits & MAP_EVENT_NAV_DONE) {
+        if (bits & MAP_EVENT_RENDER_DONE) {
             MapRender::applyRenderedViewport();
         }
     }
@@ -151,14 +151,11 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
         int16_t canvasX = -MAP_MARGIN_X - offsetX;
         int16_t canvasY = -MAP_MARGIN_Y - offsetY;
 
-        canvasX -= navSubTileX;
-        canvasY -= navSubTileY;
-
         lv_obj_set_pos(map_canvas, canvasX, canvasY);
     }
 
     // Tiles downloaded over Wi-Fi since the last frame: redraw to show them
-    if (!isScrollingMap && !redraw_in_progress && !navRenderPending &&
+    if (!isScrollingMap && !redraw_in_progress && !viewportRenderPending &&
         MapTileFetch::takeNewTiles()) {
         UIMapManager::redraw_map_canvas();
     }
@@ -187,14 +184,14 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
                 if (renderTileX != prevRenderTileX || renderTileY != prevRenderTileY) {
                     ESP_LOGV(TAG, "Refresh (GPS moved tile, full redraw) - pendingResetPan set");
                     redraw_map_canvas();
-                } else if (!redraw_in_progress && !navRenderPending &&
+                } else if (!redraw_in_progress && !viewportRenderPending &&
                            (offsetX != 0 || offsetY != 0 || positionChanged)) {
                     // Apply precise pixel offset based on new map_center_lat/lon without re-rendering the whole tile.
                     // pendingResetPan will ensure offsetX/Y are zeroed in applyRenderedViewport.
                     MapRender::applyRenderedViewport();
                     ESP_LOGV(TAG, "Refresh (GPS moved inside tile, pan viewport) - pendingResetPan set");
                 }
-            } else if (!redraw_in_progress && !navRenderPending) {
+            } else if (!redraw_in_progress && !viewportRenderPending) {
                 ESP_LOGD(TAG, "Refresh (station overlay only)");
                 MapRender::refreshStationOverlay();
             }
@@ -203,7 +200,7 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
 }
 
 // =============================================================================
-// redraw_map_canvas — enqueue async render (NAV or raster) on Core 0
+// redraw_map_canvas — enqueue async raster render on Core 0
 // =============================================================================
 
 void redraw_map_canvas() {
@@ -231,113 +228,24 @@ void redraw_map_canvas() {
     ESP_LOGD(TAG, "Render tile: %d/%d, sprite tile: %d/%d, offset: %d,%d",
                   renderTileX, renderTileY, centerTileX, centerTileY, offsetX, offsetY);
 
-    if (STORAGE_Utils::isSDAvailable()) {
-        // Check if NAV data available: try each region for pack file or legacy tile
-        // Z6-Z8: force raster — NAV feature density too high for ESP32
-        char navCheckPath[128];
-        bool isNavMode = false;
-        if (navRegionCount > 0 && map_current_zoom >= 9) {
-            // Skip SD.exists() probe when already in NAV mode — avoids SPI bus
-            // contention with renderNavViewport (Phase 2: runs on another core).
-            // NAV→raster transition only happens on zoom-out below Z9 (handled above).
-            if (navModeActive) {
-                isNavMode = true;
-            } else if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-                for (int r = 0; r < navRegionCount && !isNavMode; r++) {
-                    // Try NPK2 pack file first
-                    snprintf(navCheckPath, sizeof(navCheckPath), "/LoRa_Tracker/VectMaps/%s/Z%d.nav",
-                             navRegions[r].c_str(), map_current_zoom);
-                    isNavMode = STORAGE_Utils::fileExists(String(navCheckPath));
-                    if (!isNavMode) {
-                        // Try split pack (Z{z}_0.nav)
-                        snprintf(navCheckPath, sizeof(navCheckPath), "/LoRa_Tracker/VectMaps/%s/Z%d_0.nav",
-                                 navRegions[r].c_str(), map_current_zoom);
-                        isNavMode = STORAGE_Utils::fileExists(String(navCheckPath));
-                    }
-                    if (!isNavMode) {
-                        // Fallback: legacy individual tile
-                        snprintf(navCheckPath, sizeof(navCheckPath), "/LoRa_Tracker/VectMaps/%s/%d/%d/%d.nav",
-                                 navRegions[r].c_str(), map_current_zoom, renderTileX, renderTileY);
-                        isNavMode = STORAGE_Utils::fileExists(String(navCheckPath));
-                    }
-                }
-                xSemaphoreGiveRecursive(spiMutex);
-            } else {
-                ESP_LOGW(TAG, "isNavMode check TIMEOUT (spiMutex busy) at Z%d", map_current_zoom);
-            }
-        }
+    if (STORAGE_Utils::isSDAvailable() && backViewportSprite) {
+        // Enqueue async raster compositing on Core 0 (latest request wins)
+        MapEngine::ViewportRenderRequest req = {};
+        req.centerTileX = renderTileX;
+        req.centerTileY = renderTileY;
+        req.centerLat = map_center_lat;
+        req.centerLon = map_center_lon;
+        req.zoom = (uint8_t)map_current_zoom;
+        req.targetSprite = backViewportSprite;
+        strncpy(req.region, map_current_region.c_str(), sizeof(req.region) - 1);
+        req.region[sizeof(req.region) - 1] = '\0';
 
-        if (isNavMode) {
-            // NAV priority: free all raster cache to maximize PSRAM for NAV tiles
-            if (!navModeActive) {
-                navModeActive = true;
-                MapEngine::initNavPool();
-                MapEngine::clearTileCache();
-                ESP_LOGD(TAG, "After initNavPool & clearTileCache - PSRAM free: %u KB, largest block: %u KB",
-                              ESP.getFreePsram() / 1024,
-                              heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024);
-                MapTiles::switchZoomTable(nav_zooms, nav_zoom_count);
-            }
+        MapEngine::enqueueViewportRender(req);
+        viewportRenderPending = true;
 
-            // Enqueue async NAV render on Core 0 (non-blocking)
-            if (backViewportSprite) {
-                MapEngine::NavRenderRequest req = {};
-                req.centerTileX = renderTileX;
-                req.centerTileY = renderTileY;
-                req.centerLat = map_center_lat;
-                req.centerLon = map_center_lon;
-                req.zoom = (uint8_t)map_current_zoom;
-                req.targetSprite = backViewportSprite;
-                req.isRaster = false;
-                req.regionCount = navRegionCount;
-                for (int r = 0; r < navRegionCount && r < 8; r++) {
-                    strncpy(req.regions[r], navRegions[r].c_str(), 63);
-                    req.regions[r][63] = '\0';
-                }
-
-                MapEngine::enqueueNavRender(req);
-                navRenderPending = true;
-
-                ESP_LOGD(TAG, "NAV render enqueued - PSRAM free: %u KB, largest block: %u KB",
-                              ESP.getFreePsram() / 1024,
-                              heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024);
-            }
-
-            // Return early — map_refresh_timer_cb handles memcpy + stations when done
-            // Keep redraw_in_progress = true until applyRenderedViewport clears it
-            return;
-        } else {
-            if (navModeActive) {
-                navModeActive = false;
-                MapEngine::clearTileCache();
-                MapEngine::destroyNavPool();
-                MapTiles::switchToRasterZoomTable();
-            }
-
-            // Enqueue async raster compositing on Core 0 (same pattern as NAV)
-            if (backViewportSprite) {
-                MapEngine::NavRenderRequest req = {};
-                req.centerTileX = renderTileX;
-                req.centerTileY = renderTileY;
-                req.centerLat = map_center_lat;
-                req.centerLon = map_center_lon;
-                req.zoom = (uint8_t)map_current_zoom;
-                req.targetSprite = backViewportSprite;
-                req.isRaster = true;
-                req.regionCount = 1;
-                strncpy(req.regions[0], map_current_region.c_str(), 63);
-                req.regions[0][63] = '\0';
-
-                MapEngine::enqueueNavRender(req);
-                navRenderPending = true;
-
-                ESP_LOGD(TAG, "Raster render enqueued Z%d - PSRAM free: %u KB",
-                              map_current_zoom, ESP.getFreePsram() / 1024);
-            }
-
-            // Return early — map_refresh_timer_cb handles memcpy + stations when done
-            return;
-        }
+        ESP_LOGD(TAG, "Raster render enqueued Z%d - PSRAM free: %u KB",
+                      map_current_zoom, ESP.getFreePsram() / 1024);
+        // map_refresh_timer_cb applies the viewport + stations when done
     }
 }
 
@@ -412,15 +320,7 @@ void create_map_screen() {
         map_center_lon = defaultLon;
     }
 
-    // Vector (NAV) maps are set aside on this branch: no NAV region is
-    // discovered, so the map stays on raster tiles at every zoom.
-
-    ESP_LOGI(TAG, "Regions discovered - Maps: '%s', VectMaps: %d region(s)",
-                  map_current_region.c_str(), navRegionCount);
-
-    // Unicode font for vector map labels (VLW from SD, ~105 KB PSRAM): only
-    // the NAV renderer uses it, so it is not loaded without a NAV region.
-    if (navRegionCount > 0) MapEngine::loadMapFont();
+    ESP_LOGI(TAG, "Map region: '%s'", map_current_region.c_str());
 
     // Clean up old station buttons if screen is being recreated
     MapRender::cleanup_station_buttons();
@@ -551,10 +451,7 @@ void create_map_screen() {
 
     MapEngine::initDecoders();
     // Initialize the static tile cache pool now that critical sprites are allocated
-    // Only if we are not in persistent NAV mode (to avoid reallocating 2MB of raster tiles)
-    if (!navModeActive) {
-        MapEngine::initTileCache(&tft);
-    }
+    MapEngine::initTileCache(&tft);
     // Point canvas buffer directly at front sprite (no separate allocation)
     if (frontViewportSprite) {
         map_canvas_buf = (lv_color_t*)frontViewportSprite->getBuffer();
@@ -591,85 +488,14 @@ void create_map_screen() {
         // Try to load tiles from SD card
         bool hasTiles = false;
         if (STORAGE_Utils::isSDAvailable()) {
-            // Check if NAV data available: try each region for pack file or legacy tile
-            // Z6-Z8: force raster — NAV feature density too high for ESP32
-            char navCheckPath[128];
-            bool isNavMode = false;
-            if (navRegionCount > 0 && map_current_zoom >= 9) {
-                if (navModeActive) {
-                    isNavMode = true;
-                } else if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-                    for (int r = 0; r < navRegionCount && !isNavMode; r++) {
-                        // Try NPK2 pack file first
-                        snprintf(navCheckPath, sizeof(navCheckPath), "/LoRa_Tracker/VectMaps/%s/Z%d.nav",
-                                 navRegions[r].c_str(), map_current_zoom);
-                        isNavMode = STORAGE_Utils::fileExists(String(navCheckPath));
-                        if (!isNavMode) {
-                            // Try split pack (Z{z}_0.nav)
-                            snprintf(navCheckPath, sizeof(navCheckPath), "/LoRa_Tracker/VectMaps/%s/Z%d_0.nav",
-                                     navRegions[r].c_str(), map_current_zoom);
-                            isNavMode = STORAGE_Utils::fileExists(String(navCheckPath));
-                        }
-                        if (!isNavMode) {
-                            // Fallback: legacy individual tile
-                            snprintf(navCheckPath, sizeof(navCheckPath), "/LoRa_Tracker/VectMaps/%s/%d/%d/%d.nav",
-                                     navRegions[r].c_str(), map_current_zoom, centerTileX, centerTileY);
-                            isNavMode = STORAGE_Utils::fileExists(String(navCheckPath));
-                        }
-                    }
-                    xSemaphoreGiveRecursive(spiMutex);
-                } else {
-                    ESP_LOGW(TAG, "isNavMode check TIMEOUT (spiMutex busy) at Z%d", map_current_zoom);
-                }
-            }
-
-            if (isNavMode) {
-                // NAV priority: free all raster cache to maximize PSRAM for NAV tiles
-                navModeActive = true;
-                MapEngine::initNavPool();
-                MapEngine::clearTileCache();
-                ESP_LOGD(TAG, "After initNavPool & clearTileCache - PSRAM free: %u KB, largest block: %u KB",
-                              ESP.getFreePsram() / 1024,
-                              heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024);
-                MapTiles::switchZoomTable(nav_zooms, nav_zoom_count);
-
-                // NAV viewport rendering
-                // renderNavViewport() calls esp_task_wdt_reset() frequently enough
-                // (every 32 scanlines, every 64 features) to stay within 30s timeout
-
-                // Build region pointer array for renderNavViewport
-                const char* regionPtrs[NAV_MAX_REGIONS];
-                for (int r = 0; r < navRegionCount; r++) regionPtrs[r] = navRegions[r].c_str();
-
-                if (backViewportSprite && frontViewportSprite) {
-                    ESP_LOGI(TAG, "Before renderNavViewport - PSRAM free: %u KB, largest block: %u KB",
-                                  ESP.getFreePsram() / 1024,
-                                  heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024);
-                    hasTiles = MapEngine::renderNavViewport(
-                        map_center_lat, map_center_lon, (uint8_t)map_current_zoom,
-                        *backViewportSprite, regionPtrs, navRegionCount);
-                    if (hasTiles) {
-                        MapRender::copyBackToFront();
-                    }
-                } else {
-                    ESP_LOGW(TAG, "No viewport sprites available for NAV rendering");
-                }
-
-            } else {
-                if (navModeActive) {
-                    MapEngine::clearTileCache();
-                    MapEngine::destroyNavPool();
-                }
-                navModeActive = false;
-                MapTiles::switchToRasterZoomTable();
-                // Raster viewport compositing into back sprite
-                if (backViewportSprite && frontViewportSprite) {
-                    hasTiles = MapEngine::renderRasterViewport(
-                        map_center_lat, map_center_lon, (uint8_t)map_current_zoom,
-                        *backViewportSprite, map_current_region.c_str());
-                    if (hasTiles) {
-                        MapRender::copyBackToFront();
-                    }
+            MapTiles::switchToRasterZoomTable();
+            // Raster viewport compositing into back sprite
+            if (backViewportSprite && frontViewportSprite) {
+                hasTiles = MapEngine::renderRasterViewport(
+                    map_center_lat, map_center_lon, (uint8_t)map_current_zoom,
+                    *backViewportSprite, map_current_region.c_str());
+                if (hasTiles) {
+                    MapRender::copyBackToFront();
                 }
             }
         }
@@ -684,9 +510,10 @@ void create_map_screen() {
             // Canvas coordinates: the visible window starts at MAP_MARGIN_X/Y.
             lv_canvas_draw_text(map_canvas, MAP_MARGIN_X + 10,
                 MAP_MARGIN_Y + (MAP_VISIBLE_HEIGHT - 88) / 2, SCREEN_WIDTH - 20, &label_dsc,
-                "No offline map on the SD card.\n"
-                "Vector maps:\n/LoRa_Tracker/VectMaps/REGION/\n"
-                "Raster tiles:\n/LoRa_Tracker/Maps/REGION/z/x/y.png");
+                "No map tiles yet.\n"
+                "Enable Wi-Fi to download them, or copy\n"
+                "/LoRa_Tracker/Maps/REGION/REGION.pmtiles\n"
+                "or /LoRa_Tracker/Maps/REGION/z/x/y.png");
         }
 
         // Draw GPS traces for mobile stations (on canvas, under station icons)

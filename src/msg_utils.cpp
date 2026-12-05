@@ -28,7 +28,7 @@
 #include "notification_utils.h"
 #include "bluetooth_utils.h"
 #include "storage_utils.h"
-#include "nav_types.h"   // PSRAMAllocator (cache d'apercus en PSRAM)
+#include "psram_allocator.h"   // PSRAMAllocator (cache d'apercus en PSRAM)
 #include "winlink_utils.h"
 #include "configuration.h"
 #include "board_pinout.h"

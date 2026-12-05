@@ -43,11 +43,10 @@ static inline void resetPanOffset() {
 }
 
 static inline void commitVisualCenter() {
-    int visualCenterPx = MAP_SPRITE_SIZE / 2 + offsetX + navSubTileX;
-    int visualCenterPy = MAP_SPRITE_SIZE / 2 + offsetY + navSubTileY;
+    int visualCenterPx = MAP_SPRITE_SIZE / 2 + offsetX;
+    int visualCenterPy = MAP_SPRITE_SIZE / 2 + offsetY;
     MapMath::pixelToLatLon(visualCenterPx, visualCenterPy,
-                           map_current_zoom, navModeActive,
-                           centerTileX, centerTileY,
+                           map_current_zoom,
                            map_center_lat, map_center_lon,
                            &map_center_lat, &map_center_lon);
 }
@@ -112,11 +111,7 @@ namespace MapInput {
 
         MapEngine::stopRenderTask();
 
-        // Do not destroy NAV pool or clear cache on exit to prevent PSRAM fragmentation.
-        // Keep NAV mode active if it was, so returning to map keeps the same zoom/context.
-        // MapEngine::clearTileCache();
-        // MapEngine::destroyNavPool();
-        // MapTiles::switchZoomTable(raster_zooms, raster_zoom_count);
+        // The raster cache is kept on exit (no PSRAM fragmentation, same zoom on return).
 
         MapRender::cleanup_station_buttons();
         // Commented out to preserve user panning/follow state between map sessions
@@ -168,39 +163,25 @@ namespace MapInput {
     }
 
     void btn_map_zoomin_clicked(lv_event_t* e) {
-        if (redraw_in_progress || navRenderPending) {
+        if (redraw_in_progress || viewportRenderPending) {
             pendingZoom = 1;
             if (btn_zoomin) lv_obj_add_state(btn_zoomin, LV_STATE_PRESSED);
             return;
         }
 
-        if (!navModeActive && navRegionCount > 0 &&
-            map_current_zoom < nav_zooms[0] &&
-            (map_zoom_index >= map_zoom_count - 1 ||
-             map_available_zooms[map_zoom_index + 1] > nav_zooms[0])) {
-            commitVisualCenter();
-            MapTiles::switchZoomTable(nav_zooms, nav_zoom_count);
-            MapEngine::initNavPool();
-            map_zoom_index = 0;
-            map_current_zoom = nav_zooms[0];
-            ESP_LOGI(TAG, "Zoom in: %d (raster->NAV)", map_current_zoom);
-            if (btn_zoomin) lv_obj_add_state(btn_zoomin, LV_STATE_PRESSED);
-            resetZoom();
-            UIMapManager::redraw_map_canvas();
-        } else if (map_zoom_index < map_zoom_count - 1) {
+        if (map_zoom_index < map_zoom_count - 1) {
             commitVisualCenter();
             map_zoom_index++;
             map_current_zoom = map_available_zooms[map_zoom_index];
             ESP_LOGI(TAG, "Zoom in: %d", map_current_zoom);
             if (btn_zoomin) lv_obj_add_state(btn_zoomin, LV_STATE_PRESSED);
-            if (navModeActive) MapEngine::clearTileCache();
             resetZoom();
             UIMapManager::redraw_map_canvas();
         }
     }
 
     void btn_map_zoomout_clicked(lv_event_t* e) {
-        if (redraw_in_progress || navRenderPending) {
+        if (redraw_in_progress || viewportRenderPending) {
             pendingZoom = -1;
             if (btn_zoomout) lv_obj_add_state(btn_zoomout, LV_STATE_PRESSED);
             return;
@@ -211,17 +192,6 @@ namespace MapInput {
             map_zoom_index--;
             map_current_zoom = map_available_zooms[map_zoom_index];
             ESP_LOGI(TAG, "Zoom out: %d", map_current_zoom);
-            if (btn_zoomout) lv_obj_add_state(btn_zoomout, LV_STATE_PRESSED);
-            if (navModeActive) MapEngine::clearTileCache();
-            resetZoom();
-            UIMapManager::redraw_map_canvas();
-        } else if (navModeActive) {
-            commitVisualCenter();
-            navModeActive = false;
-            MapEngine::clearTileCache();
-            MapEngine::destroyNavPool();
-            MapTiles::switchToRasterZoomTable();
-            ESP_LOGI(TAG, "Zoom out: %d (NAV->raster)", map_current_zoom);
             if (btn_zoomout) lv_obj_add_state(btn_zoomout, LV_STATE_PRESSED);
             resetZoom();
             UIMapManager::redraw_map_canvas();
@@ -271,8 +241,8 @@ namespace MapInput {
                 scrollMap(-dx, -dy);
 
                 if (map_canvas) {
-                    int16_t canvasX = -MAP_MARGIN_X - offsetX - navSubTileX;
-                    int16_t canvasY = -MAP_MARGIN_Y - offsetY - navSubTileY;
+                    int16_t canvasX = -MAP_MARGIN_X - offsetX;
+                    int16_t canvasY = -MAP_MARGIN_Y - offsetY;
                     lv_obj_set_pos(map_canvas, canvasX, canvasY);
                 }
 
@@ -318,7 +288,7 @@ namespace MapInput {
             if (!wasDragging) {
                 // Hit zones are stored in canvas space (canvasX - MAP_MARGIN_X).
                 // Convert them to current screen space using the live canvas
-                // position, which folds in offsetX/Y, navSubTileX/Y and any pan.
+                // position, which folds in offsetX/Y and any pan.
                 int canvasPosX = map_canvas ? lv_obj_get_x(map_canvas) : 0;
                 int canvasPosY = map_canvas ? lv_obj_get_y(map_canvas) : 0;
                 for (int i = 0; i < stationHitZoneCount; i++) {
