@@ -31,6 +31,7 @@
 
 #include "map_tiles.h"
 #include "map_pmtiles.h"
+#include "map_tile_fetch.h"
 #include "map_engine.h"
 #include "map_coordinate_math.h"
 #include "storage_utils.h"
@@ -550,7 +551,8 @@ namespace MapTiles {
                 if (mapsDir) {
                     struct dirent* entry;
                     while ((entry = readdir(mapsDir)) != nullptr) {
-                        if (entry->d_type == DT_DIR && entry->d_name[0] != '.') {
+                        if (entry->d_type == DT_DIR && entry->d_name[0] != '.' &&
+                            strcmp(entry->d_name, MAP_ONLINE_DIR) != 0) {   // downloaded tiles, not a region
                             map_current_region = String(entry->d_name);
                             ESP_LOGI(TAG, "Region: %s", map_current_region.c_str());
                             break;

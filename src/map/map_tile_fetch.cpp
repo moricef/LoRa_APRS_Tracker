@@ -33,7 +33,6 @@ static const char* TAG = "MapTileFetch";
 
 namespace {
     struct TileRequest {
-        char     region[48];
         uint8_t  zoom;
         int32_t  x;
         int32_t  y;
@@ -142,10 +141,11 @@ namespace {
         SharedSpiGuard spiGuard(pdMS_TO_TICKS(2000));
         if (!spiGuard.acquired() || !STORAGE_Utils::isSDAvailable()) return false;
 
-        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%u", r.region, (unsigned)r.zoom);
+        mkdir(SD_MOUNT_POINT "/LoRa_Tracker/Maps/" MAP_ONLINE_DIR, 0775);
+        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/" MAP_ONLINE_DIR "/%u", (unsigned)r.zoom);
         mkdir(dir, 0775);
-        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%u/%ld",
-                 r.region, (unsigned)r.zoom, (long)r.x);
+        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/" MAP_ONLINE_DIR "/%u/%ld",
+                 (unsigned)r.zoom, (long)r.x);
         mkdir(dir, 0775);
         snprintf(path, sizeof(path), "%s/%ld.png", dir, (long)r.y);
         snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -261,8 +261,8 @@ namespace {
 
 namespace MapTileFetch {
 
-    void request(const char* region, uint8_t zoom, int tileX, int tileY) {
-        if (!region || !region[0] || tileX < 0 || tileY < 0) return;
+    void request(uint8_t zoom, int tileX, int tileY) {
+        if (tileX < 0 || tileY < 0) return;
         if (tileX >= (1 << zoom) || tileY >= (1 << zoom)) return;
         if (Config.display.tileUrl.isEmpty() || !WIFI_Utils::isConnected()) return;
 
@@ -274,7 +274,6 @@ namespace MapTileFetch {
         if (!start()) return;
 
         TileRequest r = {};
-        strncpy(r.region, region, sizeof(r.region) - 1);
         r.zoom = zoom;
         r.x = tileX;
         r.y = tileY;

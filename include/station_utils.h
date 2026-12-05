@@ -43,6 +43,7 @@ struct MapStation {
     TracePoint trace[TRACE_MAX_POINTS];
     uint8_t    traceCount;
     uint8_t    traceHead;
+    uint16_t   heardCount;   // position packets heard, weights the heat layer
 };
 
 extern MapStation (&mapStations)[MAP_STATIONS_MAX];   // constructed in PSRAM (station_utils.cpp)

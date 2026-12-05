@@ -6,6 +6,9 @@
 #include "map_engine.h"
 #include "map_pmtiles.h"
 #include "map_tile_fetch.h"
+#include "map_heat.h"
+#include "configuration.h"
+extern Configuration Config;
 #include "map_internal.h"
 #include "ui_map_manager.h"
 #include "sd_logger.h"
@@ -1448,7 +1451,7 @@ namespace MapEngine {
     // =========================================================================
     bool renderRasterViewport(float centerLat, float centerLon, uint8_t zoom,
                               LGFX_Sprite &map, const char* region) {
-        if (!region || !region[0]) return false;
+        if (!region) region = "";   // no region: archive and region folders skipped, Online still used
 
         // Acquire render lock (same as NAV) — prevents clearTileCache during render
         if (renderLock) xSemaphoreTake(renderLock, portMAX_DELAY);
@@ -1562,12 +1565,19 @@ namespace MapEngine {
                 if (spiMutex && xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
                     if (STORAGE_Utils::isSDAvailable()) {
                         struct stat _pst;
-                        snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%d/%d/%d.png",
-                                 region, zoom, tileX, tileY);
-                        if (stat(path, &_pst) == 0) { found = true; }
-                        else {
-                            snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%d/%d/%d.jpg",
+                        if (region[0]) {
+                            snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%d/%d/%d.png",
                                      region, zoom, tileX, tileY);
+                            if (stat(path, &_pst) == 0) { found = true; }
+                            else {
+                                snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%d/%d/%d.jpg",
+                                         region, zoom, tileX, tileY);
+                                if (stat(path, &_pst) == 0) { found = true; }
+                            }
+                        }
+                        if (!found) {   // tiles downloaded over Wi-Fi
+                            snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/Maps/" MAP_ONLINE_DIR "/%d/%d/%d.png",
+                                     zoom, tileX, tileY);
                             if (stat(path, &_pst) == 0) { found = true; }
                         }
                     }
@@ -1576,7 +1586,7 @@ namespace MapEngine {
 
                 if (!found) {
                     // Neither archive nor folders: download it if Wi-Fi is up
-                    MapTileFetch::request(region, zoom, tileX, tileY);
+                    MapTileFetch::request(zoom, tileX, tileY);
                     continue;
                 }
 
@@ -1599,6 +1609,12 @@ namespace MapEngine {
                     cacheSlot->isValid = false; // Ensure it's marked as invalid on failure
                 }
             }
+        }
+
+        // Activity heat layer, under the traces and station symbols drawn later
+        if (tilesLoaded > 0 && Config.display.heatMap) {
+            MapHeat::paint((uint16_t*)map.getBuffer(), viewportW, viewportH,
+                           centerLat, centerLon, zoom);
         }
 
         uint64_t endTime = esp_timer_get_time();

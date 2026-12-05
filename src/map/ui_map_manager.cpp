@@ -384,6 +384,27 @@ void create_map_screen() {
         MapTiles::discoverDefaultPosition();
     }
 
+    // No current fix and no previous view: last own position, then the first
+    // heard station with a position (as platy-aprs does)
+    if (map_center_lat == 0.0f && map_center_lon == 0.0f) {
+        double lastLat, lastLon;
+        if (gpsFilter.getUiPosition(&lastLat, &lastLon) && (lastLat != 0.0 || lastLon != 0.0)) {
+            map_center_lat = (float)lastLat;
+            map_center_lon = (float)lastLon;
+            ESP_LOGI(TAG, "No fix: last own position %.4f, %.4f", map_center_lat, map_center_lon);
+        } else {
+            for (int i = 0; i < MAP_STATIONS_MAX; i++) {
+                if (mapStations[i].valid &&
+                    (mapStations[i].latitude != 0.0f || mapStations[i].longitude != 0.0f)) {
+                    map_center_lat = mapStations[i].latitude;
+                    map_center_lon = mapStations[i].longitude;
+                    ESP_LOGI(TAG, "No own position: centered on %s", mapStations[i].callsign.c_str());
+                    break;
+                }
+            }
+        }
+    }
+
     // Use tile-derived default if no GPS and no prior position
     if (map_center_lat == 0.0f && map_center_lon == 0.0f &&
         defaultLat != 0.0f && defaultLon != 0.0f) {

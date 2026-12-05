@@ -204,6 +204,8 @@ You will find details about:
 - [LVGL](https://lvgl.io/) - UI library
 - [LovyanGFX](https://github.com/lovyan03/LovyanGFX) - Graphics library
 - [IceNav-v3](https://github.com/jgauchia/IceNav-v3) - NAV format and vector rendering
+- [platy-aprs](https://github.com/oumike/platy-aprs) by Michael A. Cojocari - activity heat layer on the map
+- [wadamesh](https://github.com/ALLFATHER-BV/wadamesh) by ALLFATHER-BV - PMTiles archive reader for raster maps
 
 **Map data**: © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
 

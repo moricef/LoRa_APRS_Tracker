@@ -86,6 +86,7 @@ bool Configuration::writeFile() {
         data["display"]["turn180"]                  = display.turn180;
         data["display"]["showSymbol"]               = display.showSymbol;
         data["display"]["tileUrl"]                  = display.tileUrl;
+        data["display"]["heatMap"]                  = display.heatMap;
 
         data["gpsConfig"]["strict3DFix"]            = gpsConfig.strict3DFix;
 
@@ -244,12 +245,14 @@ bool Configuration::readFile() {
             !data["display"].containsKey("timeout") ||
             !data["display"].containsKey("turn180") ||
             !data["display"].containsKey("showSymbol") ||
-            !data["display"].containsKey("tileUrl")) needsRewrite = true;
+            !data["display"].containsKey("tileUrl") ||
+            !data["display"].containsKey("heatMap")) needsRewrite = true;
         display.ecoMode                 = data["display"]["ecoMode"] | false;
         display.timeout                 = data["display"]["timeout"] | 4;
         display.turn180                 = data["display"]["turn180"] | false;
         display.showSymbol              = data["display"]["showSymbol"] | true;
         display.tileUrl                 = data["display"]["tileUrl"] | "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+        display.heatMap                 = data["display"]["heatMap"] | true;
 
         if (!data["gpsConfig"].containsKey("strict3DFix")) needsRewrite = true;
         gpsConfig.strict3DFix           = data["gpsConfig"]["strict3DFix"] | false;
@@ -471,6 +474,7 @@ void Configuration::setDefaultValues() {
     display.timeout                 = 4;
     display.turn180                 = false;
     display.tileUrl                 = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+    display.heatMap                 = true;
     display.showSymbol              = true;
 
     gpsConfig.strict3DFix           = false;

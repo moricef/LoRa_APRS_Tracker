@@ -308,6 +308,7 @@ namespace WEB_Utils {
         Config.display.turn180                  = request->hasParam("display.turn180", true);
         Config.display.showSymbol               = request->hasParam("display.showSymbol", true);
         Config.display.tileUrl                  = getParamStringSafe("display.tileUrl", Config.display.tileUrl);
+        Config.display.heatMap                  = request->hasParam("display.heatMap", true);
 
         //  Bluetooth
         Config.bluetooth.active                 = request->hasParam("bluetooth.active", true);

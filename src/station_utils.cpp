@@ -146,6 +146,7 @@ namespace STATION_Utils {
             mapStations[i].valid      = false;
             mapStations[i].traceCount = 0;
             mapStations[i].traceHead  = 0;
+            mapStations[i].heardCount = 0;
         }
         mapStationsCount = 0;
     }
@@ -270,6 +271,7 @@ namespace STATION_Utils {
                 mapStations[i].overlay   = overlay;
                 mapStations[i].rssi      = rssi;
                 mapStations[i].lastTime  = millis();
+                if (mapStations[i].heardCount < UINT16_MAX) mapStations[i].heardCount++;
                 return;
             }
         }
@@ -291,6 +293,7 @@ namespace STATION_Utils {
                 mapStations[i].valid      = true;
                 mapStations[i].traceCount = 0;
                 mapStations[i].traceHead  = 0;
+                mapStations[i].heardCount = 1;
                 mapStationsCount++;
                 return;
             }
@@ -311,6 +314,7 @@ namespace STATION_Utils {
         mapStations[oldestIndex].valid      = true;
         mapStations[oldestIndex].traceCount = 0;
         mapStations[oldestIndex].traceHead  = 0;
+        mapStations[oldestIndex].heardCount = 1;
     }
 
     // Clean old map stations (older than rememberStationTime)
