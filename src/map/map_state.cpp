@@ -1,4 +1,6 @@
 #include "map_state.h"
+#include <esp_heap_caps.h>
+#include <new>
 
 namespace MapState {
 
@@ -72,7 +74,13 @@ namespace MapState {
     // -------------------------------------------------------------------------
     // GPS filter
     // -------------------------------------------------------------------------
-    MapGPSFilter gpsFilter;
+    // ~6 KB of trace history: constructed once in PSRAM at startup
+    static MapGPSFilter* allocGpsFilter() {
+        void* mem = heap_caps_malloc(sizeof(MapGPSFilter), MALLOC_CAP_SPIRAM);
+        if (!mem) mem = ::operator new(sizeof(MapGPSFilter));
+        return new (mem) MapGPSFilter();
+    }
+    MapGPSFilter& gpsFilter = *allocGpsFilter();
     bool         pendingResetPan = false;
 
     // -------------------------------------------------------------------------

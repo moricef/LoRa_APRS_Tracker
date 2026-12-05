@@ -20,7 +20,9 @@
 #include "mock_esp_log.h"
 #else
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #endif
+#include <new>
 static const char *TAG = "Station";
 
 #include <APRSPacketLib.h>
@@ -96,7 +98,21 @@ struct nearStation {
 nearStation nearbyStations[nearbyStationsSize];
 
 // Map stations for displaying on map
-MapStation mapStations[MAP_STATIONS_MAX];
+// ~19 KB with the traces: constructed once in PSRAM at startup
+static MapStation* allocMapStations() {
+    const size_t bytes = sizeof(MapStation) * MAP_STATIONS_MAX;
+#ifdef UNIT_TEST
+    void* mem = ::operator new(bytes);
+#else
+    void* mem = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+    if (!mem) mem = ::operator new(bytes);
+#endif
+    MapStation* stations = static_cast<MapStation*>(mem);
+    for (int i = 0; i < MAP_STATIONS_MAX; i++) new (&stations[i]) MapStation();
+    return stations;
+}
+MapStation (&mapStations)[MAP_STATIONS_MAX] =
+    *reinterpret_cast<MapStation (*)[MAP_STATIONS_MAX]>(allocMapStations());
 int mapStationsCount = 0;
 
 // Expose mapStationsCount to UIMapManager namespace

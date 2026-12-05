@@ -124,7 +124,7 @@ namespace MapState {
     // -------------------------------------------------------------------------
     // GPS filter
     // -------------------------------------------------------------------------
-    extern MapGPSFilter gpsFilter;
+    extern MapGPSFilter& gpsFilter;   // constructed in PSRAM (map_state.cpp)
     extern bool         pendingResetPan;
 
     // -------------------------------------------------------------------------

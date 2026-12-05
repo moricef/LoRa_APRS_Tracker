@@ -45,7 +45,7 @@ struct MapStation {
     uint8_t    traceHead;
 };
 
-extern MapStation mapStations[MAP_STATIONS_MAX];
+extern MapStation (&mapStations)[MAP_STATIONS_MAX];   // constructed in PSRAM (station_utils.cpp)
 extern int mapStationsCount;
 
 namespace STATION_Utils {

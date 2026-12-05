@@ -13,6 +13,7 @@
 #include <climits>
 #include <cmath>
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 
 #include "map_state.h"
 #include "map_render.h"
@@ -390,10 +391,14 @@ namespace MapRender {
 
     // Max points for combined SD + RAM trace rendering
     static constexpr int TRACE_RENDER_MAX = 1024;
-    static lv_point_t trace_points[TRACE_RENDER_MAX];
+    static lv_point_t* trace_points = nullptr;   // TRACE_RENDER_MAX points, PSRAM, allocated once
 
     void draw_own_trace() {
         if (!map_canvas || !map_canvas_buf) return;
+        if (!trace_points) {
+            trace_points = (lv_point_t*)heap_caps_malloc(TRACE_RENDER_MAX * sizeof(lv_point_t), MALLOC_CAP_SPIRAM);
+            if (!trace_points) return;
+        }
 
         // Pixel skip threshold based on zoom (avoid overdraw)
         int minPixDist2 = 0;
@@ -452,8 +457,12 @@ namespace MapRender {
         };
 
         // 1. SD points
-        static TraceRecord sdBuf[512];
-        static int sdIndices[512];
+        // SD read buffers: PSRAM, allocated once
+        static TraceRecord* sdBuf = nullptr;
+        static int* sdIndices = nullptr;
+        if (!sdBuf) sdBuf = (TraceRecord*)heap_caps_malloc(512 * sizeof(TraceRecord), MALLOC_CAP_SPIRAM);
+        if (!sdIndices) sdIndices = (int*)heap_caps_malloc(512 * sizeof(int), MALLOC_CAP_SPIRAM);
+        if (!sdBuf || !sdIndices) return;
         int sdCount = TraceSD::readViewport(minLat, maxLat, minLon, maxLon, sdBuf, 512, sdIndices);
         
         // Break the polyline when consecutive points are separated by a long
