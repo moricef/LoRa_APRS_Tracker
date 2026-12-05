@@ -38,6 +38,13 @@ public:
     int     timeout;
 };
 
+// Station Wi-Fi switches itself off when it is of no use (0 = never)
+class WiFi_AutoOff {
+public:
+    int     noLinkMinutes;      // not connected to any network for this long
+    int     idleMinutes;        // connected but map, web page and APRS-IS unused for this long
+};
+
 class Beacon {
 public:
     String  callsign;
@@ -167,6 +174,7 @@ public:
     std::vector<WiFi_AP>    wifiAPs;
     WiFi_Auto_AP            wifiAutoAP;
     bool                    wifiEnabled;
+    WiFi_AutoOff            wifiAutoOff;
     std::vector<Beacon>     beacons;
     Display                 display;
     Battery                 battery;

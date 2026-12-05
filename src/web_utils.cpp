@@ -26,6 +26,7 @@
 #include "configuration.h"
 #include "lora_utils.h"
 #include "web_utils.h"
+#include "wifi_utils.h"
 #include "display.h"
 #include "utils.h"
 #ifdef USE_LVGL_UI
@@ -426,6 +427,8 @@ namespace WEB_Utils {
         //  WiFi Auto AP
         Config.wifiAutoAP.password              = getParamStringSafe("wifi.autoAP.password", Config.wifiAutoAP.password);
         Config.wifiAutoAP.active                = false;    // Exit web-conf mode after validation
+        Config.wifiAutoOff.noLinkMinutes        = getParamIntSafe("wifi.autoOff.noLink", Config.wifiAutoOff.noLinkMinutes);
+        Config.wifiAutoOff.idleMinutes          = getParamIntSafe("wifi.autoOff.idle", Config.wifiAutoOff.idleMinutes);
 
         //  Notification
         Config.notification.ledTx               = request->hasParam("notification.ledTx", true);
@@ -532,6 +535,11 @@ namespace WEB_Utils {
         static bool routesRegistered = false;
 
         if (!routesRegistered) {
+            // Any web request counts as Wi-Fi use (delays the automatic switch-off)
+            server.addMiddleware([](AsyncWebServerRequest* request, ArMiddlewareNext next) {
+                WIFI_Utils::noteActivity();
+                next();
+            });
             server.on("/", HTTP_GET, handleHome);
             server.on("/status", HTTP_GET, handleStatus);
             server.on("/log", HTTP_GET, handleLog);

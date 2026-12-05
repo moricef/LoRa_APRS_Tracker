@@ -30,6 +30,9 @@
 #include "aprs_is_utils.h"
 #include "display.h"
 #include "lvgl_ui.h"
+#ifdef USE_LVGL_UI
+#include "ui_dashboard.h"
+#endif
 
 extern Configuration        Config;
 
@@ -54,6 +57,10 @@ bool        wifiConnecting          = false;    // Currently trying to connect
 uint32_t    wifiConnectStartTime    = 0;        // When current attempt started
 size_t      wifiCurrentNetworkIndex = 0;        // Which network we're trying
 bool        wifiIsReconnecting      = false;    // True if this is a reconnect (uses longer timeout)
+
+// Automatic switch-off of station Wi-Fi (Config.wifiAutoOff)
+static uint32_t wifiLastLinkMs      = 0;        // last time the station had an IP address
+static uint32_t wifiLastActivityMs  = 0;        // last map display, web request or APRS-IS link
 
 
 // =============================================================================
@@ -298,6 +305,41 @@ namespace WIFI_Utils {
 
     static bool wifiInitialized = false;
 
+    void noteActivity() {
+        wifiLastActivityMs = millis();
+    }
+
+    // Switches station Wi-Fi off when it is of no use, so that forgetting to
+    // turn it off cannot drain the battery. Same full stop as the Settings switch.
+    static bool checkAutoOff() {
+        if (!WiFiStationMode) return false;     // access point (web config): never
+        const uint32_t now = millis();
+        if (staHasIp) wifiLastLinkMs = now;
+        if (APRS_IS_Utils::isConnected()) wifiLastActivityMs = now;
+
+        const char* reason = nullptr;
+        const int noLink = Config.wifiAutoOff.noLinkMinutes;
+        const int idle   = Config.wifiAutoOff.idleMinutes;
+        if (!staHasIp && noLink > 0 && now - wifiLastLinkMs >= (uint32_t)noLink * 60000UL) {
+            reason = "no network";
+        } else if (staHasIp && idle > 0 && now - wifiLastActivityMs >= (uint32_t)idle * 60000UL) {
+            reason = "unused";
+        }
+        if (!reason) return false;
+
+        ESP_LOGI(TAG, "Auto-off (%s)", reason);
+        WiFiUserDisabled = true;
+        stop();
+#ifdef USE_LVGL_UI
+        lv_obj_t* wifiLbl = UIDashboard::getLabelWifi();
+        if (wifiLbl) {
+            lv_label_set_text(wifiLbl, "WiFi: OFF");
+            lv_obj_set_style_text_color(wifiLbl, lv_color_hex(0xff6b6b), 0);
+        }
+#endif
+        return true;
+    }
+
     void checkWiFi() {
         if (!wifiInitialized) {
             wifiInitialized = true;
@@ -308,6 +350,8 @@ namespace WIFI_Utils {
         if (WiFiUserDisabled) {
             return;
         }
+
+        if (checkAutoOff()) return;
 
         // Handle non-blocking connection in progress
         if (wifiConnecting) {
@@ -488,6 +532,7 @@ namespace WIFI_Utils {
 
     void startStationMode() {
         WiFiStationMode = true;
+        wifiLastLinkMs = wifiLastActivityMs = millis();
 
         String hostName = "Tracker-";
         if (Config.beacons.size() > 0) {

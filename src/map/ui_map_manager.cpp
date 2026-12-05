@@ -37,6 +37,7 @@
 #include "configuration.h"
 #include "station_utils.h"
 #include "utils.h"
+#include "wifi_utils.h"
 #include "storage_utils.h"
 #include "lvgl_ui.h"
 #include "map_gps_filter.h"
@@ -79,6 +80,9 @@ void addOwnTracePoint() {
 
 static void map_refresh_timer_cb(lv_timer_t* timer) {
     if (!screen_map || lv_scr_act() != screen_map) return;
+
+    // Map on screen: Wi-Fi is in use (tile downloads), keep it from auto-off
+    WIFI_Utils::noteActivity();
 
     // Check async render completion (finalize pending render — no SD access)
     if (viewportRenderPending && MapEngine::mapEventGroup) {

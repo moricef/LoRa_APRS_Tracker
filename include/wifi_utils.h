@@ -38,6 +38,7 @@ namespace WIFI_Utils {
     bool resolveHost(const char* host, IPAddress& result);   // blocking DNS lookup (IPv4)
     String getStatusLine();
     bool startAPModeNonBlocking();
+    void noteActivity();                // map shown or web request: keeps Wi-Fi from auto-off
     String getAPName();
 
 }

@@ -57,6 +57,8 @@ bool Configuration::writeFile() {
         data["wifi"]["autoAP"]["password"]          = wifiAutoAP.password;
         data["wifi"]["autoAP"]["timeout"]           = wifiAutoAP.timeout;
         data["wifi"]["enabled"]                     = wifiEnabled;
+        data["wifi"]["autoOff"]["noLink"]           = wifiAutoOff.noLinkMinutes;
+        data["wifi"]["autoOff"]["idle"]             = wifiAutoOff.idleMinutes;
 
         for (int i = 0; i < beacons.size(); i++) {
             beacons[i].callsign.trim();
@@ -215,6 +217,9 @@ bool Configuration::readFile() {
         wifiAutoAP.password         = data["wifi"]["autoAP"]["password"] | "1234567890";
         wifiAutoAP.timeout          = data["wifi"]["autoAP"]["timeout"] | 10;
         wifiEnabled                 = data["wifi"]["enabled"] | true;  // Default to enabled
+        if (!data["wifi"].containsKey("autoOff")) needsRewrite = true;
+        wifiAutoOff.noLinkMinutes   = data["wifi"]["autoOff"]["noLink"] | 5;
+        wifiAutoOff.idleMinutes     = data["wifi"]["autoOff"]["idle"] | 15;
 
         JsonArray BeaconsArray = data["beacons"];
         for (int i = 0; i < BeaconsArray.size(); i++) {
@@ -467,6 +472,8 @@ void Configuration::setDefaultValues() {
     wifiAutoAP.password             = "1234567890";
     wifiAutoAP.timeout              = 10;
     wifiEnabled                     = true;  // WiFi enabled by default
+    wifiAutoOff.noLinkMinutes       = 5;
+    wifiAutoOff.idleMinutes         = 15;
 
     for (size_t i = 0; i < 4; ++i) beacons.push_back(makeDefaultBeacon(i));
 
