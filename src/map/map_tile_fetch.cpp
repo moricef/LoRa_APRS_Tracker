@@ -13,6 +13,7 @@
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <freertos/idf_additions.h>
 #include <sys/stat.h>
@@ -60,6 +61,36 @@ namespace {
     uint8_t*        body_       = nullptr;         // PSRAM, allocated once
     size_t          bodyLen_    = 0;
     bool            bodyOverflow_ = false;
+
+    // Last downloaded tiles kept in PSRAM, so they show at once whatever
+    // happens on the SD card; the SD copy is only the offline cache.
+    struct MemoryTile {
+        uint64_t key;
+        size_t   length;      // 0 = empty
+        uint32_t seq;
+        uint8_t* data;        // kMemTileBytes, inside memBlock_
+    };
+    constexpr int    kMemTiles     = 8;
+    constexpr size_t kMemTileBytes = 96 * 1024;
+    MemoryTile        memTiles_[kMemTiles] = {};
+    uint8_t*          memBlock_    = nullptr;      // PSRAM, allocated once
+    SemaphoreHandle_t memMutex_    = nullptr;
+    uint32_t          memSeq_      = 0;
+
+    void keepInMemory(uint64_t key) {
+        if (bodyLen_ > kMemTileBytes) return;     // too big: SD copy only
+        xSemaphoreTake(memMutex_, portMAX_DELAY);
+        MemoryTile* slot = &memTiles_[0];
+        for (MemoryTile& t : memTiles_) {
+            if (t.length && t.key == key) { slot = &t; break; }
+            if (t.seq < slot->seq) slot = &t;
+        }
+        memcpy(slot->data, body_, bodyLen_);
+        slot->key = key;
+        slot->length = bodyLen_;
+        slot->seq = ++memSeq_;
+        xSemaphoreGive(memMutex_);
+    }
 
     const char* kUserAgent = "LoRa_APRS_Tracker/" UI_VERSION
                              " (+https://github.com/moricef/LoRa_APRS_Tracker)";
@@ -193,8 +224,10 @@ namespace {
                 continue;
             }
 
+            keepInMemory(keyOf(r.zoom, r.x, r.y));
+            newTiles_ = true;
+
             if (writeTile(r)) {
-                newTiles_ = true;
                 ESP_LOGD(TAG, "%u/%ld/%ld: %u bytes saved",
                          (unsigned)r.zoom, (long)r.x, (long)r.y, (unsigned)bodyLen_);
             } else {
@@ -207,6 +240,13 @@ namespace {
         if (task_) return true;
         if (!body_) body_ = (uint8_t*)heap_caps_malloc(kMaxTileBytes, MALLOC_CAP_SPIRAM);
         if (!body_) return false;
+        if (!memBlock_) {
+            memBlock_ = (uint8_t*)heap_caps_malloc(kMemTiles * kMemTileBytes, MALLOC_CAP_SPIRAM);
+            if (!memBlock_) return false;
+            for (int i = 0; i < kMemTiles; i++) memTiles_[i].data = memBlock_ + i * kMemTileBytes;
+        }
+        if (!memMutex_) memMutex_ = xSemaphoreCreateMutex();
+        if (!memMutex_) return false;
         if (!queue_) queue_ = xQueueCreate(kQueueSize, sizeof(TileRequest));
         if (!queue_) return false;
         if (xTaskCreatePinnedToCoreWithCaps(fetchTask, "TileFetch", kTaskStack, nullptr, 1,
@@ -242,6 +282,25 @@ namespace MapTileFetch {
 
         attempts_[attemptNext_] = {key, now ? now : 1};
         attemptNext_ = (attemptNext_ + 1) % kAttempts;
+    }
+
+    bool findInMemory(uint8_t zoom, int tileX, int tileY, uint8_t** data, size_t* length) {
+        if (!memMutex_ || tileX < 0 || tileY < 0) return false;
+        const uint64_t key = keyOf(zoom, tileX, tileY);
+        xSemaphoreTake(memMutex_, portMAX_DELAY);
+        for (const MemoryTile& t : memTiles_) {
+            if (t.length && t.key == key) {
+                *data = t.data;
+                *length = t.length;
+                return true;   // lock kept until releaseMemoryTile()
+            }
+        }
+        xSemaphoreGive(memMutex_);
+        return false;
+    }
+
+    void releaseMemoryTile() {
+        xSemaphoreGive(memMutex_);
     }
 
     bool takeNewTiles() {

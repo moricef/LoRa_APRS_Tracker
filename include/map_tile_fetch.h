@@ -1,19 +1,26 @@
 #ifndef MAP_TILE_FETCH_H
 #define MAP_TILE_FETCH_H
 
+#include <cstddef>
 #include <cstdint>
 
 // Downloads map tiles that are neither in the region archive nor in its folders,
 // while Wi-Fi is connected, from the Config.display.tileUrl template
-// ({z}/{x}/{y}). Each tile is written to /LoRa_Tracker/Maps/<REGION>/z/x/y.png,
-// where the raster renderer already looks. At most one request every 500 ms;
-// a tile is asked for again only 2 minutes after its last attempt.
+// ({z}/{x}/{y}). The last tiles stay in PSRAM and are drawn from there; each
+// tile is also written to /LoRa_Tracker/Maps/<REGION>/z/x/y.png as the offline
+// cache. At most one request every 500 ms; a tile is asked for again only
+// 2 minutes after its last attempt.
 namespace MapTileFetch {
 
     // Queues z/x/y for download. Non-blocking; called from the render task.
     void request(const char* region, uint8_t zoom, int tileX, int tileY);
 
-    // True once after one or more tiles were written since the last call.
+    // A tile downloaded recently, still in memory. On true the buffer is locked
+    // until releaseMemoryTile(); call it right after decoding.
+    bool findInMemory(uint8_t zoom, int tileX, int tileY, uint8_t** data, size_t* length);
+    void releaseMemoryTile();
+
+    // True once after one or more tiles were downloaded since the last call.
     bool takeNewTiles();
 
 } // namespace MapTileFetch

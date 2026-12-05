@@ -1535,6 +1535,26 @@ namespace MapEngine {
                     }
                 }
 
+                // --- Then the tiles just downloaded, still in memory ---
+                if (xSemaphoreTake(spriteMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
+                    uint8_t* tileData = nullptr;
+                    size_t tileLength = 0;
+                    bool decoded = false;
+                    if (MapTileFetch::findInMemory(zoom, tileX, tileY, &tileData, &tileLength)) {
+                        decoded = renderTileFromMemory(tileData, tileLength, *cacheSlot->sprite);
+                        MapTileFetch::releaseMemoryTile();
+                    }
+                    xSemaphoreGive(spriteMutex);
+                    if (decoded) {
+                        blitTileToViewport(cacheSlot->sprite, offsetX, offsetY);
+                        snprintf(cacheSlot->filePath, sizeof(cacheSlot->filePath),
+                                 "download %d/%d/%d", zoom, tileX, tileY);
+                        cacheSlot->isValid = true;
+                        tilesLoaded++;
+                        continue;
+                    }
+                }
+
                 // --- Then the z/x/y folders on SD ---
                 char path[128];
                 bool found = false;
