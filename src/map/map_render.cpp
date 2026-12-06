@@ -64,7 +64,8 @@ static MapState::CachedSymbol* parseAndGetSymbol(const char* aprsSymbol) {
 // slot: 0 = me, 1..MAP_STATIONS_MAX = mapStations[slot - 1]; hitW: tap zone width.
 static void drawStationOnCanvas(int canvasX, int canvasY,
                                 const char* callsign, const char* aprsSymbol,
-                                int8_t stationIdx, int8_t slot = -1, int hitW = 80) {
+                                int8_t stationIdx, int8_t slot = -1, int hitW = 80,
+                                double labelAngle = NAN) {
     if (!map_canvas) return;
 
     int symX = canvasX - SYMBOL_SIZE / 2;
@@ -98,41 +99,63 @@ static void drawStationOnCanvas(int canvasX, int canvasY,
         }
     }
 
-    // Callsign label below symbol
+    // Callsign label: below the symbol, or, in an open group, on the outer
+    // side along the spoke (labelAngle = direction from the group centre)
+    const bool alongSpoke = !std::isnan(labelAngle);
+    int boxX1 = canvasX - SYMBOL_SIZE / 2, boxY1 = canvasY - SYMBOL_SIZE / 2;
+    int boxX2 = canvasX + SYMBOL_SIZE / 2, boxY2 = canvasY + SYMBOL_SIZE / 2;
     if (callsign) {
+        lv_point_t text_size;
+        lv_txt_get_size(&text_size, callsign, &lv_font_montserrat_12, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+
+        int padding_x = 8;
+        int padding_y = 4;
+        int textW = text_size.x + padding_x;
+        int textH = text_size.y + padding_y;
+        int textX = canvasX - textW / 2;
         int textY = canvasY + SYMBOL_SIZE / 2 + 2;
-        if (textY >= 0 && textY < MAP_SPRITE_SIZE) {
-            lv_point_t text_size;
-            lv_txt_get_size(&text_size, callsign, &lv_font_montserrat_12, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-
-            int padding_x = 8;
-            int padding_y = 4;
-            int textW = text_size.x + padding_x;
-            int textH = text_size.y + padding_y;
-            int textX = canvasX - textW / 2;
-            if (textX < 0) textX = 0;
-
-            lv_draw_rect_dsc_t bg_dsc;
-            lv_draw_rect_dsc_init(&bg_dsc);
-            bg_dsc.bg_color = lv_color_hex(0xDDDDDD);
-            bg_dsc.bg_opa = LV_OPA_COVER;
-            bg_dsc.radius = 2;
-            lv_canvas_draw_rect(map_canvas, textX, textY, textW, textH, &bg_dsc);
-
-            lv_draw_label_dsc_t label_dsc;
-            lv_draw_label_dsc_init(&label_dsc);
-            label_dsc.color = lv_color_hex(0x332221);
-            label_dsc.font = &lv_font_montserrat_12;
-            lv_canvas_draw_text(map_canvas, textX + (padding_x / 2), textY + (padding_y / 2), textW, &label_dsc, callsign);
+        if (alongSpoke) {
+            const double c = cos(labelAngle), sn = sin(labelAngle);
+            if (fabs(c) >= 0.5) {          // spoke mostly horizontal: label left or right
+                textX = c > 0 ? canvasX + SYMBOL_SIZE / 2 + 2 : canvasX - SYMBOL_SIZE / 2 - 2 - textW;
+                textY = canvasY - textH / 2;
+            } else if (sn < 0) {           // spoke pointing up: label above
+                textY = canvasY - SYMBOL_SIZE / 2 - 2 - textH;
+            }
         }
+        textX = std::max(0, std::min(MAP_SPRITE_SIZE - textW, textX));
+        textY = std::max(0, std::min(MAP_SPRITE_SIZE - textH, textY));
+
+        lv_draw_rect_dsc_t bg_dsc;
+        lv_draw_rect_dsc_init(&bg_dsc);
+        bg_dsc.bg_color = lv_color_hex(0xDDDDDD);
+        bg_dsc.bg_opa = LV_OPA_COVER;
+        bg_dsc.radius = 2;
+        lv_canvas_draw_rect(map_canvas, textX, textY, textW, textH, &bg_dsc);
+
+        lv_draw_label_dsc_t label_dsc;
+        lv_draw_label_dsc_init(&label_dsc);
+        label_dsc.color = lv_color_hex(0x332221);
+        label_dsc.font = &lv_font_montserrat_12;
+        lv_canvas_draw_text(map_canvas, textX + (padding_x / 2), textY + (padding_y / 2), textW, &label_dsc, callsign);
+
+        boxX1 = std::min(boxX1, textX); boxY1 = std::min(boxY1, textY);
+        boxX2 = std::max(boxX2, textX + textW); boxY2 = std::max(boxY2, textY + textH);
     }
 
     // Store hit zone for tap detection
     if (stationIdx >= 0 && stationHitZoneCount < MAP_STATIONS_HIT_MAX) {
-        stationHitZones[stationHitZoneCount].x = canvasX - MAP_MARGIN_X;
-        stationHitZones[stationHitZoneCount].y = canvasY - MAP_MARGIN_Y + 12;
-        stationHitZones[stationHitZoneCount].w = hitW;
-        stationHitZones[stationHitZoneCount].h = 50;
+        if (alongSpoke) {   // open group: icon + label box, a little enlarged
+            stationHitZones[stationHitZoneCount].x = (boxX1 + boxX2) / 2 - MAP_MARGIN_X;
+            stationHitZones[stationHitZoneCount].y = (boxY1 + boxY2) / 2 - MAP_MARGIN_Y;
+            stationHitZones[stationHitZoneCount].w = boxX2 - boxX1 + 8;
+            stationHitZones[stationHitZoneCount].h = boxY2 - boxY1 + 8;
+        } else {
+            stationHitZones[stationHitZoneCount].x = canvasX - MAP_MARGIN_X;
+            stationHitZones[stationHitZoneCount].y = canvasY - MAP_MARGIN_Y + 12;
+            stationHitZones[stationHitZoneCount].w = hitW;
+            stationHitZones[stationHitZoneCount].h = 50;
+        }
         stationHitZones[stationHitZoneCount].stationIdx = stationIdx;
         stationHitZones[stationHitZoneCount].slot = slot;
         stationHitZones[stationHitZoneCount].group = false;
@@ -432,6 +455,7 @@ namespace MapRender {
         line_dsc.color = lv_color_hex(0x000000);
         line_dsc.width = 1;
         static int dispX[N], dispY[N];
+        static double dispAngle[N];
         double ringOffset = -M_PI / 2.0;
         for (int m = 0; m < n; m++) {
             // Eight stations per ring; denser groups grow outwards ring by ring
@@ -451,6 +475,7 @@ namespace MapRender {
             const double fit = ringCount >= 2 ? 72.0 / (2.0 * sin(M_PI / ringCount)) : 32.0;
             const int radius = (int)lround(std::min(72.0, std::max(32.0, fit))) + ring * 28;
             const int i = members[m];
+            dispAngle[i] = angle;
             dispX[i] = std::max(40, std::min(MAP_SPRITE_SIZE - 40, centerX + (int)lround(cos(angle) * radius)));
             dispY[i] = std::max(12, std::min(MAP_SPRITE_SIZE - 32, centerY + (int)lround(sin(angle) * radius)));
             lv_point_t pts[2] = {{(lv_coord_t)mk[i].x, (lv_coord_t)mk[i].y},
@@ -465,7 +490,7 @@ namespace MapRender {
         lv_canvas_draw_rect(map_canvas, centerX - 3, centerY - 3, 7, 7, &dot);
         for (int m = 0; m < n; m++) {
             const int i = members[m];
-            drawStationOnCanvas(dispX[i], dispY[i], mk[i].call, mk[i].sym, mk[i].idx, (int8_t)i, 64);
+            drawStationOnCanvas(dispX[i], dispY[i], mk[i].call, mk[i].sym, mk[i].idx, (int8_t)i, 64, dispAngle[i]);
         }
     }
 
