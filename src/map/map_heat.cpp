@@ -61,10 +61,11 @@ namespace {
         b = kStops[seg][2] + (kStops[seg + 1][2] - kStops[seg][2]) * t / 64;
     }
 
-    // Each cell holds (level << 8) | fade: level is the station's activity
-    // (0..255), fade the kernel value at that distance. Keeping the larger value
-    // means the most active station wins where halos overlap; nothing adds up.
-    void splat(int cx, int cy, uint8_t level, bool halfFade) {
+    // Each cell holds (fade << 8) | level: fade is the kernel value at that
+    // distance, level the station's activity (0..255). Keeping the larger value
+    // means the halo strongest at that spot wins where halos overlap, so each
+    // station keeps its own colour around it; level only breaks ties. Nothing adds up.
+    void splat(int cx, int cy, uint8_t level) {
         const int x0 = cx - kRadius < 0 ? 0 : cx - kRadius;
         const int x1 = cx + kRadius >= gridW_ ? gridW_ - 1 : cx + kRadius;
         const int y0 = cy - kRadius < 0 ? 0 : cy - kRadius;
@@ -75,7 +76,7 @@ namespace {
             const uint8_t* k = kernel_ + (y - cy + kRadius) * kSide + (kRadius - cx);
             for (int x = x0; x <= x1; x++) {
                 if (!k[x]) continue;
-                const uint16_t v = (uint16_t)((level << 8) | (halfFade ? k[x] >> 1 : k[x]));
+                const uint16_t v = (uint16_t)((k[x] << 8) | level);
                 if (v > row[x]) row[x] = v;
             }
         }
@@ -123,17 +124,11 @@ namespace MapHeat {
         for (int i = 0; i < MAP_STATIONS_MAX; i++) {
             const MapStation& s = mapStations[i];
             if (!s.valid) continue;
-            const int n = s.traceCount > TRACE_MAX_POINTS ? TRACE_MAX_POINTS : s.traceCount;
-            for (int p = 0; p < n; p++) {
-                const TracePoint& t = s.trace[p];
-                if (t.lat == 0.0f && t.lon == 0.0f) continue;
-                if (cell(t.lat, t.lon, cx, cy)) { splat(cx, cy, 0, true); any = true; }
-            }
             if (s.latitude == 0.0f && s.longitude == 0.0f) continue;
             const float heard = s.heardCount > 1 ? (float)s.heardCount : 1.0f;
             const float ratio = logf(heard) / logRed;
             const uint8_t level = (uint8_t)lroundf(255.0f * (ratio > 1.0f ? 1.0f : ratio));
-            if (cell(s.latitude, s.longitude, cx, cy)) { splat(cx, cy, level, false); any = true; }
+            if (cell(s.latitude, s.longitude, cx, cy)) { splat(cx, cy, level); any = true; }
         }
         if (!any) return;
 
@@ -143,11 +138,11 @@ namespace MapHeat {
             uint16_t* prow = buf + (size_t)y * w;
             for (int x = 0; x < w; x++) {
                 const uint16_t cellv = hrow[x / kScale];
-                const uint8_t fade = cellv & 0xFF;
+                const uint8_t fade = cellv >> 8;
                 if (!fade) continue;
                 const int a = fade * kMaxAlpha / 255;
                 int hr, hg, hb;
-                heatColor((uint8_t)(cellv >> 8), hr, hg, hb);
+                heatColor((uint8_t)(cellv & 0xFF), hr, hg, hb);
                 const uint16_t p = prow[x];
                 const int r = ((p >> 11) & 0x1F) << 3, g = ((p >> 5) & 0x3F) << 2, b = (p & 0x1F) << 3;
                 const int nr = r + (hr - r) * a / 255, ng = g + (hg - g) * a / 255, nb = b + (hb - b) * a / 255;

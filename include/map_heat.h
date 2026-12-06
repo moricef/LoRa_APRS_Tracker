@@ -6,10 +6,10 @@
 // Activity heat layer over the raster map, after the principle of platy-aprs
 // (src/ui/map_view.cpp, paintHeat): a soft disc around every heard position
 // on a blue-cyan-green-yellow-red ramp, blended into the map
-// with a capped opacity so streets stay visible. Uses each station's last
-// position and its trace history. Each halo has one colour, its station's
+// with a capped opacity so streets stay visible. Only each station's last
+// position is used, not its trace. Each halo has one colour, its station's
 // activity: packets heard, absolute log scale (1 = blue, 50+ = red); opacity fades
-// with distance and the most active station wins where halos overlap.
+// with distance and the halo strongest at each spot wins where halos overlap.
 // Computed at half resolution in a PSRAM
 // buffer allocated once.
 namespace MapHeat {
