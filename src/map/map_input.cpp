@@ -52,6 +52,7 @@ static inline void commitVisualCenter() {
 }
 
 static inline void resetZoom() {
+    spiderExpandedSlot = -1;   // a zoom closes the open station group
     MapTiles::initCenterTileFromLatLon(map_center_lat, map_center_lon);
     resetPanOffset();
 }
@@ -226,6 +227,7 @@ namespace MapInput {
             if (!dragStarted) {
                 if (abs(dx) > START_THRESHOLD || abs(dy) > START_THRESHOLD) {
                     dragStarted = true;
+                    spiderExpandedSlot = -1;   // panning closes the open station group
                     if (map_follow_gps) {
                         map_follow_gps = false;
                         ESP_LOGD(TAG, "map_follow_gps DISABLED due to confirmed drag.");
@@ -287,11 +289,18 @@ namespace MapInput {
 
             if (!wasDragging) {
                 // Hit zones are stored in canvas space (canvasX - MAP_MARGIN_X).
-                // Convert them to current screen space using the live canvas
-                // position, which folds in offsetX/Y and any pan.
-                int canvasPosX = map_canvas ? lv_obj_get_x(map_canvas) : 0;
-                int canvasPosY = map_canvas ? lv_obj_get_y(map_canvas) : 0;
+                // Convert them to screen space with the canvas' absolute position:
+                // it folds in offsetX/Y, any pan, and the map container's own place
+                // on the screen (35 px under the title bar, 0 in full screen).
+                lv_area_t canvasArea = {0, 0, 0, 0};
+                if (map_canvas) lv_obj_get_coords(map_canvas, &canvasArea);
+                int canvasPosX = canvasArea.x1;
+                int canvasPosY = canvasArea.y1;
+                bool hitAny = false;
+                // Group badges first, so a nearby station's zone does not take the tap
+                for (int pass = 0; pass < 2 && !hitAny; pass++)
                 for (int i = 0; i < stationHitZoneCount; i++) {
+                    if (stationHitZones[i].group != (pass == 0)) continue;
                     int16_t hx = stationHitZones[i].x + MAP_MARGIN_X + canvasPosX;
                     int16_t hy = stationHitZones[i].y + MAP_MARGIN_Y + canvasPosY;
                     int16_t hw = stationHitZones[i].w;
@@ -299,6 +308,13 @@ namespace MapInput {
 
                     if (p.x >= hx - hw/2 && p.x <= hx + hw/2 &&
                         p.y >= hy - hh/2 && p.y <= hy + hh/2) {
+                        hitAny = true;
+                        if (stationHitZones[i].group) {
+                            // Collapsed group: open it (spiderfy)
+                            spiderExpandedSlot = stationHitZones[i].slot;
+                            if (!redraw_in_progress && !viewportRenderPending) MapRender::refreshStationOverlay();
+                            break;
+                        }
                         int stationIdx = stationHitZones[i].stationIdx;
                         MapStation* station = STATION_Utils::getMapStation(stationIdx);
                         if (station && station->valid && station->callsign.length() > 0) {
@@ -307,6 +323,11 @@ namespace MapInput {
                         }
                         break;
                     }
+                }
+                if (!hitAny && spiderExpandedSlot >= 0) {
+                    // A tap beside the open group closes it
+                    spiderExpandedSlot = -1;
+                    if (!redraw_in_progress && !viewportRenderPending) MapRender::refreshStationOverlay();
                 }
             }
             break;

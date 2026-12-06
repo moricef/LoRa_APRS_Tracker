@@ -107,9 +107,13 @@ namespace MapState {
     struct StationHitZone {
         int16_t x, y;
         int16_t w, h;
-        int8_t  stationIdx;  // Index dans mapStations[], -1 = unused
+        int8_t  stationIdx;  // Index dans mapStations[], -1 = my position
+        int8_t  slot;        // 0 = my position, i + 1 = mapStations[i]
+        bool    group;       // collapsed group: a tap opens it
     };
-    constexpr int MAP_STATIONS_HIT_MAX = 15;  // == MAP_STATIONS_MAX
+    constexpr int MAP_STATIONS_HIT_MAX = 26;  // == MAP_STATIONS_MAX + my position (checked in map_render.cpp)
+    // Open station group (spiderfy): slot of one of its members, -1 = none
+    extern int            spiderExpandedSlot;
     extern StationHitZone stationHitZones[MAP_STATIONS_HIT_MAX];
     extern int            stationHitZoneCount;
 

@@ -12,6 +12,7 @@
 #include <freertos/event_groups.h>
 #include <climits>
 #include <cmath>
+#include <algorithm>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 
@@ -59,10 +60,11 @@ static MapState::CachedSymbol* parseAndGetSymbol(const char* aprsSymbol) {
     return MapTiles::getSymbolCacheEntry(table, symbol);
 }
 
-// Draw a single station directly on the canvas (symbol + overlay letter + callsign)
+// Draw a single station directly on the canvas (symbol + overlay letter + callsign).
+// slot: 0 = me, 1..MAP_STATIONS_MAX = mapStations[slot - 1]; hitW: tap zone width.
 static void drawStationOnCanvas(int canvasX, int canvasY,
                                 const char* callsign, const char* aprsSymbol,
-                                int8_t stationIdx) {
+                                int8_t stationIdx, int8_t slot = -1, int hitW = 80) {
     if (!map_canvas) return;
 
     int symX = canvasX - SYMBOL_SIZE / 2;
@@ -129,9 +131,48 @@ static void drawStationOnCanvas(int canvasX, int canvasY,
     if (stationIdx >= 0 && stationHitZoneCount < MAP_STATIONS_HIT_MAX) {
         stationHitZones[stationHitZoneCount].x = canvasX - MAP_MARGIN_X;
         stationHitZones[stationHitZoneCount].y = canvasY - MAP_MARGIN_Y + 12;
-        stationHitZones[stationHitZoneCount].w = 80;
+        stationHitZones[stationHitZoneCount].w = hitW;
         stationHitZones[stationHitZoneCount].h = 50;
         stationHitZones[stationHitZoneCount].stationIdx = stationIdx;
+        stationHitZones[stationHitZoneCount].slot = slot;
+        stationHitZones[stationHitZoneCount].group = false;
+        stationHitZoneCount++;
+    }
+}
+
+// A collapsed group: a round badge with the number of stations, at the group's
+// centre, no symbol or call sign. A tap on it opens the group (slot: a member).
+static void drawGroupBadge(int cx, int cy, int count, int8_t slot) {
+    if (!map_canvas) return;
+    char txt[12];
+    snprintf(txt, sizeof(txt), "%d", count);
+    lv_point_t ts;
+    lv_txt_get_size(&ts, txt, &lv_font_montserrat_14, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    const int d = std::max(SYMBOL_SIZE, (int)ts.x + 10);
+    lv_draw_rect_dsc_t bd;
+    lv_draw_rect_dsc_init(&bd);
+    bd.bg_color = lv_color_hex(0x000000);
+    bd.bg_opa = LV_OPA_COVER;
+    bd.radius = LV_RADIUS_CIRCLE;
+    bd.border_color = lv_color_hex(0xffffff);
+    bd.border_width = 2;
+    bd.border_opa = LV_OPA_COVER;
+    lv_canvas_draw_rect(map_canvas, cx - d / 2, cy - SYMBOL_SIZE / 2, d, SYMBOL_SIZE, &bd);
+    lv_draw_label_dsc_t ld;
+    lv_draw_label_dsc_init(&ld);
+    ld.color = lv_color_hex(0xffffff);
+    ld.font = &lv_font_montserrat_14;
+    ld.align = LV_TEXT_ALIGN_CENTER;
+    lv_canvas_draw_text(map_canvas, cx - d / 2, cy - ts.y / 2, d, &ld, txt);
+
+    if (stationHitZoneCount < MAP_STATIONS_HIT_MAX) {
+        stationHitZones[stationHitZoneCount].x = cx - MAP_MARGIN_X;
+        stationHitZones[stationHitZoneCount].y = cy - MAP_MARGIN_Y;
+        stationHitZones[stationHitZoneCount].w = std::max(60, d + 24);   // finger-sized
+        stationHitZones[stationHitZoneCount].h = 60;
+        stationHitZones[stationHitZoneCount].stationIdx = -1;
+        stationHitZones[stationHitZoneCount].slot = slot;
+        stationHitZones[stationHitZoneCount].group = true;
         stationHitZoneCount++;
     }
 }
@@ -291,22 +332,25 @@ namespace MapRender {
         draw_station_traces();
         draw_own_trace();
 
-        // Own position (on top of traces)
+        // Markers by slot: 0 = my position, i + 1 = mapStations[i]
+        static_assert(MAP_STATIONS_HIT_MAX == MAP_STATIONS_MAX + 1, "one tap zone per station plus mine");
+        // Work arrays kept static: off the LVGL task stack (this runs in LVGL context only)
+        struct Mk { bool vis; int x, y; int8_t idx; const char* call; const char* sym; };
+        static Mk mk[MAP_STATIONS_MAX + 1];
+        for (auto& m : mk) m = Mk{};
+        char mySymbol[32];
         double uiLat, uiLon;
+        Beacon* currentBeacon = &Config.beacons[myBeaconsIndex];
         if (gpsFilter.getUiPosition(&uiLat, &uiLon)) {
             int myX, myY;
             MapMath::latLonToPixel(uiLat, uiLon,
                           map_center_lat, map_center_lon, map_current_zoom, &myX, &myY);
             if (myX >= 0 && myX < MAP_SPRITE_SIZE && myY >= 0 && myY < MAP_SPRITE_SIZE) {
-                Beacon* currentBeacon = &Config.beacons[myBeaconsIndex];
-                char fullSymbol[32];
-                snprintf(fullSymbol, sizeof(fullSymbol), "%s%s",
+                snprintf(mySymbol, sizeof(mySymbol), "%s%s",
                          currentBeacon->overlay.c_str(), currentBeacon->symbol.c_str());
-                drawStationOnCanvas(myX, myY, currentBeacon->callsign.c_str(), fullSymbol, -1);
+                mk[0] = {true, myX, myY, -1, currentBeacon->callsign.c_str(), mySymbol};
             }
         }
-
-        // Received stations (on top of traces)
         STATION_Utils::cleanOldMapStations();
         for (int i = 0; i < MAP_STATIONS_MAX; i++) {
             MapStation* station = STATION_Utils::getMapStation(i);
@@ -315,10 +359,113 @@ namespace MapRender {
                 MapMath::latLonToPixel(station->latitude, station->longitude,
                               map_center_lat, map_center_lon, map_current_zoom, &stX, &stY);
                 if (stX >= 0 && stX < MAP_SPRITE_SIZE && stY >= 0 && stY < MAP_SPRITE_SIZE) {
-                    drawStationOnCanvas(stX, stY, station->callsign.c_str(),
-                                        station->symbol.c_str(), i);
+                    mk[i + 1] = {true, stX, stY, (int8_t)i,
+                                 station->callsign.c_str(), station->symbol.c_str()};
                 }
             }
+        }
+
+        // Groups: each marker not yet grouped founds a group (my position first),
+        // and takes the ungrouped markers whose icon overlaps its own. No chaining
+        // from neighbour to neighbour, so a group never stretches across the map.
+        constexpr int N = MAP_STATIONS_MAX + 1;
+        constexpr int overlapDistance = SYMBOL_SIZE;   // icons that really overlap on the T-Deck screen
+        static int root[N];
+        static int size[N];
+        static long sumX[N], sumY[N];
+        for (int i = 0; i < N; i++) { root[i] = -1; size[i] = 0; sumX[i] = 0; sumY[i] = 0; }
+        for (int a = 0; a < N; a++) {
+            if (!mk[a].vis || root[a] >= 0) continue;
+            for (int b = a; b < N; b++) {
+                if (!mk[b].vis || root[b] >= 0) continue;
+                if (abs(mk[a].x - mk[b].x) < overlapDistance && abs(mk[a].y - mk[b].y) < overlapDistance) {
+                    root[b] = a;
+                    size[a]++;
+                    sumX[a] += mk[b].x;
+                    sumY[a] += mk[b].y;
+                }
+            }
+        }
+
+        if (spiderExpandedSlot < 0 || spiderExpandedSlot >= N || !mk[spiderExpandedSlot].vis
+            || size[root[spiderExpandedSlot]] < 2)
+            spiderExpandedSlot = -1;
+        const int openRoot = spiderExpandedSlot >= 0 ? root[spiderExpandedSlot] : -1;
+
+        // Outside the open group: single stations as usual, a collapsed group as
+        // one badge with its number of stations, at the group's centre
+        for (int i = 0; i < N; i++) {
+            if (!mk[i].vis || root[i] == openRoot) continue;
+            const int r = root[i];
+            if (size[r] >= 2) {
+                if (i == r) drawGroupBadge(sumX[r] / size[r], sumY[r] / size[r], size[r], (int8_t)r);
+                continue;
+            }
+            drawStationOnCanvas(mk[i].x, mk[i].y, mk[i].call, mk[i].sym, mk[i].idx, (int8_t)i);
+        }
+        if (openRoot < 0) return;
+
+        // Open group: centre dot, members on rings around it, each keeping its
+        // true bearing from the centre as closely as possible
+        static int members[N];
+        static double bearings[N];
+        int n = 0;
+        long cxs = 0, cys = 0;
+        for (int i = 0; i < N; i++) if (mk[i].vis && root[i] == openRoot) { cxs += mk[i].x; cys += mk[i].y; n++; }
+        const int centerX = cxs / n, centerY = cys / n;
+        n = 0;
+        for (int i = 0; i < N; i++) {
+            if (!mk[i].vis || root[i] != openRoot) continue;
+            members[n] = i;
+            bearings[n] = atan2((double)(mk[i].y - centerY), (double)(mk[i].x - centerX));
+            n++;
+        }
+        for (int i = 1; i < n; i++) {   // sort by bearing
+            const int m = members[i]; const double bb = bearings[i];
+            int j = i;
+            while (j > 0 && bearings[j - 1] > bb) { members[j] = members[j - 1]; bearings[j] = bearings[j - 1]; j--; }
+            members[j] = m; bearings[j] = bb;
+        }
+
+        lv_draw_line_dsc_t line_dsc;
+        lv_draw_line_dsc_init(&line_dsc);
+        line_dsc.color = lv_color_hex(0x000000);
+        line_dsc.width = 1;
+        static int dispX[N], dispY[N];
+        double ringOffset = -M_PI / 2.0;
+        for (int m = 0; m < n; m++) {
+            // Eight stations per ring; denser groups grow outwards ring by ring
+            const int ring = m / 8, ringStart = ring * 8;
+            const int ringCount = std::min(8, n - ringStart);
+            const int ringIndex = m - ringStart;
+            if (ringIndex == 0) {
+                double sx = 0.0, sy = 0.0;
+                for (int k = 0; k < ringCount; k++) {
+                    const double dev = bearings[ringStart + k] - (2.0 * M_PI * k) / ringCount;
+                    sx += cos(dev); sy += sin(dev);
+                }
+                if (sx != 0.0 || sy != 0.0) ringOffset = atan2(sy, sx);
+            }
+            const double angle = ringOffset + (2.0 * M_PI * ringIndex) / ringCount;
+            // Radius just large enough for neighbouring call sign labels (~72 px) not to overlap
+            const double fit = ringCount >= 2 ? 72.0 / (2.0 * sin(M_PI / ringCount)) : 32.0;
+            const int radius = (int)lround(std::min(72.0, std::max(32.0, fit))) + ring * 28;
+            const int i = members[m];
+            dispX[i] = std::max(40, std::min(MAP_SPRITE_SIZE - 40, centerX + (int)lround(cos(angle) * radius)));
+            dispY[i] = std::max(12, std::min(MAP_SPRITE_SIZE - 32, centerY + (int)lround(sin(angle) * radius)));
+            lv_point_t pts[2] = {{(lv_coord_t)mk[i].x, (lv_coord_t)mk[i].y},
+                                 {(lv_coord_t)dispX[i], (lv_coord_t)dispY[i]}};
+            lv_canvas_draw_line(map_canvas, pts, 2, &line_dsc);
+        }
+        lv_draw_rect_dsc_t dot;
+        lv_draw_rect_dsc_init(&dot);
+        dot.radius = LV_RADIUS_CIRCLE;
+        dot.bg_opa = LV_OPA_COVER;
+        dot.bg_color = lv_color_hex(0x000000);
+        lv_canvas_draw_rect(map_canvas, centerX - 3, centerY - 3, 7, 7, &dot);
+        for (int m = 0; m < n; m++) {
+            const int i = members[m];
+            drawStationOnCanvas(dispX[i], dispY[i], mk[i].call, mk[i].sym, mk[i].idx, (int8_t)i, 64);
         }
     }
 

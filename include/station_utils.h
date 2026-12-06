@@ -20,9 +20,10 @@
 #define STATION_UTILS_H_
 
 #include <Arduino.h>
+#include <atomic>
 
 // Structure for stations to display on map
-#define MAP_STATIONS_MAX 15
+#define MAP_STATIONS_MAX 25
 #define TRACE_MAX_POINTS 100
 
 struct TracePoint {
@@ -64,6 +65,8 @@ namespace STATION_Utils {
     void    loadIndex(uint8_t type);
 
     // Map stations management
+    // Set when a station position is received; the map redraws its stations and clears it
+    extern std::atomic<bool> mapStationsChanged;
     void    mapStationsInit();
     void    addMapStation(const String& callsign, float lat, float lon, const String& symbol, const String& overlay, int rssi);
     void    cleanOldMapStations();

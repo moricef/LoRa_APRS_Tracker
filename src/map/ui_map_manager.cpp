@@ -164,6 +164,13 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
         UIMapManager::redraw_map_canvas();
     }
 
+    // Station position received: show it now. During a render the stations are
+    // redrawn when it completes (applyRenderedViewport -> update_station_objects).
+    if (!isScrollingMap && !redraw_in_progress && !viewportRenderPending &&
+        STATION_Utils::mapStationsChanged.exchange(false)) {
+        MapRender::refreshStationOverlay();
+    }
+
     // 2. Periodic station refresh (received stations every ~10s OR own station moved)
     static uint16_t refreshCounter = 0;
     refreshCounter++;

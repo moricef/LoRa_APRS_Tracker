@@ -66,6 +66,7 @@ namespace MapState {
     // -------------------------------------------------------------------------
     StationHitZone stationHitZones[MAP_STATIONS_HIT_MAX];
     int            stationHitZoneCount = 0;
+    int            spiderExpandedSlot = -1;
 
     // -------------------------------------------------------------------------
     // GPS filter

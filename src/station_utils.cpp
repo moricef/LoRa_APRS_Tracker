@@ -239,10 +239,13 @@ namespace STATION_Utils {
         ESP_LOGD(TAG, "Trace simplified: %d -> %d points", TRACE_MAX_POINTS, newCount);
     }
 
+    std::atomic<bool> mapStationsChanged{false};
+
     // Add or update a station for the map
     void addMapStation(const String& callsign, float lat, float lon, const String& symbol, const String& overlay, int rssi) {
         // Skip if no valid position
         if (lat == 0.0 && lon == 0.0) return;
+        mapStationsChanged = true;   // the map shows it at once (map_refresh_timer_cb)
 
         // Check if station already exists (update it)
         for (int i = 0; i < MAP_STATIONS_MAX; i++) {
