@@ -499,7 +499,8 @@ namespace MapTiles {
                             if (tx < xMin) xMin = tx;
                             if (tx > xMax) xMax = tx;
                             char xPath[160];
-                            snprintf(xPath, sizeof(xPath), "%s/%s", path, xEntry->d_name);
+                            if (snprintf(xPath, sizeof(xPath), "%s/%s", path, xEntry->d_name) >= (int)sizeof(xPath))
+                                continue;   // name too long for a tile folder
                             DIR* xDir = opendir(xPath);
                             if (xDir) {
                                 struct dirent* yEntry;
