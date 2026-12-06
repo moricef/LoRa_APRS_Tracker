@@ -433,7 +433,11 @@ namespace POWER_Utils {
             digitalWrite(TFT_CS, HIGH);
 
             delay(500);
-            Wire.begin(BOARD_I2C_SDA, BOARD_I2C_SCL);
+            #ifndef USE_LVGL_UI
+                Wire.begin(BOARD_I2C_SDA, BOARD_I2C_SCL);
+            #endif
+            // With LVGL, LovyanGFX opens Wire on the same pins for the GT911 touch
+            // (setPins then begin); opening it here first makes setPins fail.
         #endif
     }
 

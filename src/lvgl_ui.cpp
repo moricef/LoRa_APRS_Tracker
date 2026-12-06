@@ -399,8 +399,9 @@ namespace LVGL_UI {
     digitalWrite(BOARD_BL_PIN, LOW);
 #endif
 
-    // Load saved brightness from storage
-    STATION_Utils::loadIndex(2); // Screen Brightness value
+    // Storage is not mounted yet (STORAGE_Utils::setup runs after the splash):
+    // full brightness for the splash, the saved value is loaded once storage is up.
+    screenBrightness = 255;
     // Ensure brightness is within valid range
     if (screenBrightness < BRIGHT_MIN)
       screenBrightness = BRIGHT_MIN;
