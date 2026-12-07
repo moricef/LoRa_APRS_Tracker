@@ -71,7 +71,7 @@
 </head>
 <body>
   <h1>LoRa APRS Tracker - Development ⚠️</h1>
-  <p style="text-align:center" class="version">T-Deck Plus 433 MHz / CrowPanel Advance 3.5&quot; - LVGL UI Edition - LovyanGFX library - Raster Map (online and offline)<br>Firmware version: <strong>2026-12-06</strong> (2.13.0+dev) (Development Branch)</p>
+  <p style="text-align:center" class="version">T-Deck Plus 433 MHz / CrowPanel Advance 3.5&quot; - LVGL UI Edition - LovyanGFX library - Raster Map (online and offline)<br>Firmware version: <strong>2026-12-07</strong> (2.13.1+dev) (Development Branch)</p>
 
   <div class="warning">
     <strong>⚠️ Development Build Warning:</strong>
@@ -79,9 +79,12 @@
       <li>This is a <strong>development/testing version</strong> with latest features and fixes</li>
       <li>May contain <strong>unstable or experimental code</strong></li>
       <li><strong>New platform (ESP-IDF 5):</strong> the first boot after updating from an earlier build reformats the internal storage. Your configuration (callsign, Wi-Fi, settings) is erased and must be entered again; files on the SD card are kept</li>
+      <li><strong>T-Deck Plus, update of 2026-12-07:</strong> the flash layout now uses the whole 16 MB (8 MB program, 7.9 MB internal files). The configuration stored in the T-Deck is erased by this update: export it from the web configuration first, or enter it again; files on the SD card are kept</li>
       <li><strong>Map changes in 2.13.0+dev:</strong> vector maps (VectMaps, NPK) are no longer read. The map shows raster tiles only: a PMTiles archive <code>/LoRa_Tracker/Maps/REGION/REGION.pmtiles</code>, <code>z/x/y</code> tile folders, or tiles downloaded over Wi-Fi from OpenStreetMap (kept on the SD card in <code>/LoRa_Tracker/Maps/Online</code>)</li>
       <li><strong>Activity halo:</strong> each heard station gets a coloured halo showing how many position packets were received from it since power-on: blue = 1, then cyan, green, yellow, red = 50 or more. Can be switched off in the web configuration (Display)</li>
       <li><strong>Stations close together</strong> are shown as one round badge with their number. Tap it to spread them around their centre, each linked to its true position, with its call sign on the outer side; tap elsewhere, pan or zoom to close. Stations appear on the map as soon as they are heard, up to 25.</li>
+      <li><strong>No SD card needed:</strong> APRS symbols are built into the firmware; without a card the map still shows stations, traces, halos and Wi-Fi tiles on a plain background, with a scale bar and every zoom level from 4 to 17. A card can be put in or pulled out while running</li>
+      <li><strong>Wi-Fi turns itself on</strong> when the map needs tiles (setting "Turn Wi-Fi on when the map needs tiles" in the web configuration), and the screen is really off while locked</li>
       <li><strong>Wi-Fi switches itself off</strong> after 5 minutes without network, or 15 minutes unused (map closed, no web page open). Both delays can be changed in the web configuration</li>
       <li>Details: <a href="https://github.com/moricef/LoRa_APRS_Tracker/wiki/devel-raster-map">devel raster map (EN)</a> | <a href="https://github.com/moricef/LoRa_APRS_Tracker/wiki/devel-carte-raster">carte raster devel (FR)</a></li>
       <li>Report issues on <a href="https://github.com/moricef/LoRa_APRS_Tracker/issues">GitHub</a></li>
