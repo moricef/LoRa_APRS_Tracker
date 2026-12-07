@@ -275,11 +275,31 @@ namespace {
             endAttempt(key, true);
             newTiles_ = true;
 
-            if (writeTile(r)) {
+            // A failing card can hold the shared SPI bus for seconds per write
+            // (driver retries and re-inits), which freezes the screen. After two
+            // failures in a row, tiles stay in memory only until a card is
+            // mounted again.
+            static uint8_t  writeFailures = 0;
+            static bool     sdWritesOff = false;
+            static uint32_t offAtMount = 0;
+            if (sdWritesOff && STORAGE_Utils::mountCount() != offAtMount) {
+                sdWritesOff = false;
+                writeFailures = 0;
+            }
+            if (sdWritesOff) {
+                // memory copy only
+            } else if (writeTile(r)) {
+                writeFailures = 0;
                 ESP_LOGD(TAG, "%u/%ld/%ld: %u bytes saved",
                          (unsigned)r.zoom, (long)r.x, (long)r.y, (unsigned)bodyLen_);
             } else {
                 ESP_LOGW(TAG, "%u/%ld/%ld: SD write failed", (unsigned)r.zoom, (long)r.x, (long)r.y);
+                if (++writeFailures >= 2) {
+                    sdWritesOff = true;
+                    offAtMount = STORAGE_Utils::mountCount();
+                    ESP_LOGW(TAG, "SD writes stopped after %u failures: tiles kept in memory only",
+                             (unsigned)writeFailures);
+                }
             }
         }
     }
