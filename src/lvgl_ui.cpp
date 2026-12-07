@@ -342,6 +342,30 @@ namespace LVGL_UI {
     delay(8);
     pinMode(TOUCH_INT_PIN, INPUT);
     delay(80);
+    // Then talk to it once, as lora-aprs-pager does after its wake: clear its
+    // status register and look for it at both of its I2C addresses (0x14 /
+    // 0x5D; LovyanGFX probes both only at init). Without this step touch
+    // stayed dead after some unlocks; with it, it answered every time, at the
+    // same address so far.
+    if (auto *touch = tft.touch()) {
+      auto cfg = touch->config();
+      static const uint8_t clearStatus[3] = {0x81, 0x4E, 0x00};   // GT911 status register
+      const int current = cfg.i2c_addr;
+      const int other = (current == 0x14) ? 0x5D : 0x14;
+      int found = -1;
+      for (int addr : {current, other}) {
+        if (lgfx::i2c::transactionWrite(cfg.i2c_port, addr, clearStatus, 3, cfg.freq).has_value()) {
+          found = addr;
+          break;
+        }
+      }
+      if (found >= 0 && found != current) {
+        cfg.i2c_addr = found;
+        touch->config(cfg);
+      }
+      ESP_LOGI(TAG, "Touch awake: GT911 at 0x%02X (was 0x%02X)%s", found < 0 ? 0 : found, current,
+               found < 0 ? ", no answer" : "");
+    }
 #else
     if (auto *touch = tft.touch()) touch->wakeup();
 #endif
