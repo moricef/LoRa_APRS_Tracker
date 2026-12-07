@@ -37,7 +37,8 @@ namespace MapState {
     // -------------------------------------------------------------------------
     // Constantes zoom (définies ici, pas dans .cpp)
     // -------------------------------------------------------------------------
-    constexpr int raster_zooms[]    = {6, 7, 8, 10, 12, 14};
+    // Without a PMTiles archive (z/x/y folders, Wi-Fi tiles, or no SD): every level
+    constexpr int raster_zooms[]    = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
     constexpr int raster_zoom_count = sizeof(raster_zooms) / sizeof(raster_zooms[0]);
 
     // -------------------------------------------------------------------------

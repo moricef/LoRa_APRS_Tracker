@@ -45,7 +45,8 @@ namespace {
 
     constexpr int      kQueueSize      = 32;
     constexpr int      kAttempts       = 64;
-    constexpr uint32_t kRetryMs        = 120000;   // ask again for a tile after 2 min
+    constexpr uint32_t kRetryMs        = 120000;   // a request still pending: not asked again for 2 min
+    constexpr uint32_t kFailRetryMs    = 5000;     // a failed download: asked again after 5 s
     constexpr uint32_t kMinIntervalMs  = 500;      // <= 2 requests per second
     constexpr uint32_t kIdleCloseMs    = 10000;    // drop the TLS session when idle
     constexpr size_t   kMaxTileBytes   = 256 * 1024;
@@ -54,42 +55,82 @@ namespace {
     QueueHandle_t   queue_      = nullptr;
     TaskHandle_t    task_       = nullptr;
     volatile bool   newTiles_   = false;
-    Attempt         attempts_[kAttempts] = {};    // written by request() only
+    Attempt         attempts_[kAttempts] = {};    // guarded by memMutex_
     int             attemptNext_ = 0;
 
     uint8_t*        body_       = nullptr;         // PSRAM, allocated once
     size_t          bodyLen_    = 0;
     bool            bodyOverflow_ = false;
 
-    // Last downloaded tiles kept in PSRAM, so they show at once whatever
-    // happens on the SD card; the SD copy is only the offline cache.
+    // Downloaded tiles kept in PSRAM, so they show at once whatever happens
+    // on the SD card, and stay available without a card at all. One block
+    // filled in turn (no per-tile allocation): each tile is written after the
+    // previous one, and the oldest tiles are overwritten when it wraps.
     struct MemoryTile {
         uint64_t key;
         size_t   length;      // 0 = empty
+        size_t   offset;      // inside memBlock_
         uint32_t seq;
-        uint8_t* data;        // kMemTileBytes, inside memBlock_
     };
-    constexpr int    kMemTiles     = 8;
-    constexpr size_t kMemTileBytes = 96 * 1024;
+    constexpr int    kMemTiles     = 64;             // index entries
+    constexpr size_t kMemBytes     = 1024 * 1024;    // about 40 compressed tiles
     MemoryTile        memTiles_[kMemTiles] = {};
     uint8_t*          memBlock_    = nullptr;      // PSRAM, allocated once
+    size_t            memWritePos_ = 0;
     SemaphoreHandle_t memMutex_    = nullptr;
     uint32_t          memSeq_      = 0;
 
-    void keepInMemory(uint64_t key) {
-        if (bodyLen_ > kMemTileBytes) return;     // too big: SD copy only
-        xSemaphoreTake(memMutex_, portMAX_DELAY);
-        MemoryTile* slot = &memTiles_[0];
+    // Writes a tile at the write position. Caller holds memMutex_. src may be
+    // a tile already in the block (moved to the end to keep it); returns false
+    // when it would overwrite itself.
+    bool appendLocked(uint64_t key, const uint8_t* src, size_t len) {
+        size_t pos = memWritePos_;
+        if (pos + len > kMemBytes) pos = 0;                      // wrap
+        const uint8_t* dst = memBlock_ + pos;
+        if (src >= memBlock_ && src < memBlock_ + kMemBytes && src < dst + len && dst < src + len)
+            return false;
+        MemoryTile* slot = nullptr;
         for (MemoryTile& t : memTiles_) {
-            if (t.length && t.key == key) { slot = &t; break; }
-            if (t.seq < slot->seq) slot = &t;
+            if (!t.length) continue;
+            const bool overlaps = t.offset < pos + len && pos < t.offset + t.length;
+            if (overlaps) t.length = 0;                          // overwritten
         }
-        memcpy(slot->data, body_, bodyLen_);
+        memcpy(memBlock_ + pos, src, len);
+        for (MemoryTile& t : memTiles_) {                        // the old copy of this tile
+            if (t.length && t.key == key) t.length = 0;
+        }
+        for (MemoryTile& t : memTiles_) {
+            if (!t.length) { slot = &t; break; }
+            if (!slot || t.seq < slot->seq) slot = &t;
+        }
         slot->key = key;
-        slot->length = bodyLen_;
+        slot->offset = pos;
+        slot->length = len;
         slot->seq = ++memSeq_;
+        memWritePos_ = pos + len;
+        return true;
+    }
+
+    void keepInMemory(uint64_t key) {
+        if (bodyLen_ == 0 || bodyLen_ > kMemBytes / 4) return;   // too big: SD copy only
+        xSemaphoreTake(memMutex_, portMAX_DELAY);
+        appendLocked(key, body_, bodyLen_);
         xSemaphoreGive(memMutex_);
     }
+
+    // After a download: a tile received is forgotten (asked again at once if it
+    // is lost later); a failed one is asked again after kFailRetryMs.
+    void endAttempt(uint64_t key, bool received) {
+        xSemaphoreTake(memMutex_, portMAX_DELAY);
+        const uint32_t now = millis();
+        for (Attempt& a : attempts_) {
+            if (a.key != key || a.timeMs == 0) continue;
+            a.timeMs = received ? 0 : (now - (kRetryMs - kFailRetryMs)) | 1;
+        }
+        xSemaphoreGive(memMutex_);
+    }
+
+    int lastFound_ = -1;   // memTiles_ entry handed out by findInMemory()
 
     const char* kUserAgent = "LoRa_APRS_Tracker/" UI_VERSION
                              " (+https://github.com/moricef/LoRa_APRS_Tracker)";
@@ -176,8 +217,12 @@ namespace {
                 continue;
             }
 
+            const uint64_t key = keyOf(r.zoom, r.x, r.y);
             const String tmpl = Config.display.tileUrl;
-            if (tmpl.isEmpty() || !WIFI_Utils::isConnected()) continue;
+            if (tmpl.isEmpty() || !WIFI_Utils::isConnected()) {
+                endAttempt(key, false);
+                continue;
+            }
 
             char url[256];
             if (!buildUrl(tmpl, r, url, sizeof(url))) {
@@ -221,10 +266,12 @@ namespace {
                     esp_http_client_cleanup(client);
                     client = nullptr;
                 }
+                endAttempt(key, false);
                 continue;
             }
 
-            keepInMemory(keyOf(r.zoom, r.x, r.y));
+            keepInMemory(key);
+            endAttempt(key, true);
             newTiles_ = true;
 
             if (writeTile(r)) {
@@ -241,9 +288,8 @@ namespace {
         if (!body_) body_ = (uint8_t*)heap_caps_malloc(kMaxTileBytes, MALLOC_CAP_SPIRAM);
         if (!body_) return false;
         if (!memBlock_) {
-            memBlock_ = (uint8_t*)heap_caps_malloc(kMemTiles * kMemTileBytes, MALLOC_CAP_SPIRAM);
+            memBlock_ = (uint8_t*)heap_caps_malloc(kMemBytes, MALLOC_CAP_SPIRAM);
             if (!memBlock_) return false;
-            for (int i = 0; i < kMemTiles; i++) memTiles_[i].data = memBlock_ + i * kMemTileBytes;
         }
         if (!memMutex_) memMutex_ = xSemaphoreCreateMutex();
         if (!memMutex_) return false;
@@ -267,30 +313,40 @@ namespace MapTileFetch {
         if (Config.display.tileUrl.isEmpty() || !WIFI_Utils::isConnected()) return;
 
         const uint64_t key = keyOf(zoom, tileX, tileY);
+        if (!start()) return;
+        xSemaphoreTake(memMutex_, portMAX_DELAY);
         const uint32_t now = millis();
         for (const Attempt& a : attempts_) {
-            if (a.key == key && a.timeMs != 0 && now - a.timeMs < kRetryMs) return;
+            if (a.key == key && a.timeMs != 0 && now - a.timeMs < kRetryMs) {
+                xSemaphoreGive(memMutex_);
+                return;
+            }
         }
-        if (!start()) return;
 
         TileRequest r = {};
         r.zoom = zoom;
         r.x = tileX;
         r.y = tileY;
-        if (xQueueSend(queue_, &r, 0) != pdTRUE) return;   // full: asked again on a later render
+        if (xQueueSend(queue_, &r, 0) != pdTRUE) {   // full: asked again on a later render
+            xSemaphoreGive(memMutex_);
+            return;
+        }
 
         attempts_[attemptNext_] = {key, now ? now : 1};
         attemptNext_ = (attemptNext_ + 1) % kAttempts;
+        xSemaphoreGive(memMutex_);
     }
 
     bool findInMemory(uint8_t zoom, int tileX, int tileY, uint8_t** data, size_t* length) {
         if (!memMutex_ || tileX < 0 || tileY < 0) return false;
         const uint64_t key = keyOf(zoom, tileX, tileY);
         xSemaphoreTake(memMutex_, portMAX_DELAY);
-        for (const MemoryTile& t : memTiles_) {
+        for (int i = 0; i < kMemTiles; i++) {
+            const MemoryTile& t = memTiles_[i];
             if (t.length && t.key == key) {
-                *data = t.data;
+                *data = memBlock_ + t.offset;
                 *length = t.length;
+                lastFound_ = i;
                 return true;   // lock kept until releaseMemoryTile()
             }
         }
@@ -299,6 +355,14 @@ namespace MapTileFetch {
     }
 
     void releaseMemoryTile() {
+        // The tile was just displayed: move it to the end of the block, so it
+        // is not the next one overwritten (unless it is among the newest).
+        if (lastFound_ >= 0) {
+            const MemoryTile t = memTiles_[lastFound_];
+            if (t.length && memSeq_ - t.seq > kMemTiles / 4)
+                appendLocked(t.key, memBlock_ + t.offset, t.length);
+            lastFound_ = -1;
+        }
         xSemaphoreGive(memMutex_);
     }
 

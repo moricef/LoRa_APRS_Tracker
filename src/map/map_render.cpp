@@ -346,7 +346,67 @@ namespace MapRender {
         stationHitZoneCount = 0;
     }
 
+    // Scale bar: an LVGL overlay fixed at the bottom left of the map area
+    // (not drawn on the canvas, which stays shifted after a pan). A round
+    // distance (1, 2 or 5 x 10^n m) about 60 to 120 px long.
+    static lv_obj_t* scaleBox = nullptr;
+    static lv_obj_t* scaleBar = nullptr;
+    static lv_obj_t* scaleLabel = nullptr;
+
+    static void updateScaleBar() {
+        if (!map_container) return;
+        if (!scaleBox || !lv_obj_is_valid(scaleBox) || lv_obj_get_parent(scaleBox) != map_container) {
+            scaleBox = lv_obj_create(map_container);
+            lv_obj_remove_style_all(scaleBox);
+            lv_obj_set_size(scaleBox, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+            lv_obj_clear_flag(scaleBox, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_flex_flow(scaleBox, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(scaleBox, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_column(scaleBox, 5, 0);
+            lv_obj_align(scaleBox, LV_ALIGN_BOTTOM_LEFT, 6, -6);
+
+            scaleBar = lv_obj_create(scaleBox);
+            lv_obj_remove_style_all(scaleBar);
+            lv_obj_clear_flag(scaleBar, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_style_bg_opa(scaleBar, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(scaleBar, lv_color_hex(0x000000), 0);
+            lv_obj_set_style_border_width(scaleBar, 1, 0);
+            lv_obj_set_style_border_color(scaleBar, lv_color_hex(0xFFFFFF), 0);
+            lv_obj_set_height(scaleBar, 5);
+
+            scaleLabel = lv_label_create(scaleBox);
+            lv_obj_set_style_text_font(scaleLabel, &lv_font_montserrat_12, 0);
+            lv_obj_set_style_text_color(scaleLabel, lv_color_hex(0x000000), 0);
+            lv_obj_set_style_bg_opa(scaleLabel, LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(scaleLabel, lv_color_hex(0xFFFFFF), 0);
+            lv_obj_set_style_radius(scaleLabel, 2, 0);
+            lv_obj_set_style_pad_hor(scaleLabel, 2, 0);
+        }
+
+        const double metresPerPx = 156543.03392 * cos(map_center_lat * M_PI / 180.0) /
+                                   (double)(1UL << map_current_zoom) * 256.0 / MAP_TILE_SIZE;
+        if (!(metresPerPx > 0)) return;
+        const double target = metresPerPx * 90.0;
+        double step = pow(10.0, floor(log10(target)));
+        if (target / step >= 5) step *= 5;
+        else if (target / step >= 2) step *= 2;
+        char text[16];
+        if (step >= 1000) snprintf(text, sizeof(text), "%g km", step / 1000.0);
+        else snprintf(text, sizeof(text), "%g m", step);
+
+        lv_obj_set_width(scaleBar, (lv_coord_t)lround(step / metresPerPx));
+        lv_label_set_text(scaleLabel, text);
+        lv_obj_move_foreground(scaleBox);
+    }
+
+    static void update_station_objects_impl();
+
     void update_station_objects() {
+        update_station_objects_impl();
+        updateScaleBar();
+    }
+
+    static void update_station_objects_impl() {
         if (!map_canvas || !map_canvas_buf) return;
 
         stationHitZoneCount = 0;

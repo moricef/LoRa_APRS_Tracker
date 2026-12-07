@@ -24,8 +24,8 @@ namespace MapState {
     // -------------------------------------------------------------------------
     const int* map_available_zooms = raster_zooms;
     int        map_zoom_count      = raster_zoom_count;
-    int        map_zoom_index      = 0;
-    int        map_current_zoom    = raster_zooms[0];
+    int        map_zoom_index      = 2;                 // start at Z6, as before
+    int        map_current_zoom    = raster_zooms[2];
 
     // -------------------------------------------------------------------------
     // Position & région

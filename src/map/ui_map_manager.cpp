@@ -240,7 +240,7 @@ void redraw_map_canvas() {
     ESP_LOGD(TAG, "Render tile: %d/%d, sprite tile: %d/%d, offset: %d,%d",
                   renderTileX, renderTileY, centerTileX, centerTileY, offsetX, offsetY);
 
-    if (STORAGE_Utils::isSDAvailable() && backViewportSprite) {
+    if (backViewportSprite) {   // also without SD: Wi-Fi tiles, or a plain background
         // Enqueue async raster compositing on Core 0 (latest request wins)
         MapEngine::ViewportRenderRequest req = {};
         req.centerTileX = renderTileX;
@@ -499,7 +499,7 @@ void create_map_screen() {
 
         // Try to load tiles from SD card
         bool hasTiles = false;
-        if (STORAGE_Utils::isSDAvailable()) {
+        {   // also without SD: Wi-Fi tiles kept in memory, or a plain background
             MapTiles::switchToRasterZoomTable();
             // Raster viewport compositing into back sprite
             if (backViewportSprite && frontViewportSprite) {
@@ -512,7 +512,7 @@ void create_map_screen() {
             }
         }
 
-        if (!hasTiles) {
+        if (!hasTiles && STORAGE_Utils::isSDAvailable()) {
             // No tiles - display message
             lv_draw_label_dsc_t label_dsc;
             lv_draw_label_dsc_init(&label_dsc);

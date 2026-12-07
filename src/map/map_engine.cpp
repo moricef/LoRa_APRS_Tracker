@@ -587,52 +587,61 @@ namespace MapEngine {
                 if (offsetX + MAP_TILE_SIZE <= 0 || offsetX >= viewportW) continue;
                 if (offsetY + MAP_TILE_SIZE <= 0 || offsetY >= viewportH) continue;
 
-                MapEngine::CachedTile* cacheSlot = getRasterCacheSlot(zoom, tileX, tileY);
-                if (!cacheSlot) continue;
-
-                // If slot is valid, it's a cache hit.
-                if (cacheSlot->isValid) {
-                    blitTileToViewport(cacheSlot->sprite, offsetX, offsetY);
+                // Cache hit
+                if (LGFX_Sprite* cached = findCachedRasterTile(zoom, tileX, tileY)) {
+                    blitTileToViewport(cached, offsetX, offsetY);
                     tilesLoaded++;
                     continue;
                 }
 
-                // --- Cache miss: region PMTiles archive first ---
+                // A cache slot is taken only when there is a tile to decode into
+                // it: a tile still missing (being downloaded) never evicts one
+                // already decoded. Caller holds spriteMutex.
+                auto decodeIntoSlot = [&](const char* source, auto decode) -> bool {
+                    MapEngine::CachedTile* slot = getRasterCacheSlot(zoom, tileX, tileY);
+                    if (!slot) return false;
+                    if (!decode(*slot->sprite)) {
+                        slot->isValid = false;
+                        return false;
+                    }
+                    blitTileToViewport(slot->sprite, offsetX, offsetY);
+                    snprintf(slot->filePath, sizeof(slot->filePath), "%s", source);
+                    slot->isValid = true;
+                    tilesLoaded++;
+                    return true;
+                };
+                char source[128];
+
+                // --- Region PMTiles archive first ---
                 if (MapPmTiles::isReady() &&
                     xSemaphoreTake(spriteMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
                     uint8_t* tileData = nullptr;
                     size_t tileLength = 0;
-                    bool decoded = MapPmTiles::readTile(zoom, tileX, tileY, &tileData, &tileLength) &&
-                                   renderTileFromMemory(tileData, tileLength, *cacheSlot->sprite);
-                    xSemaphoreGive(spriteMutex);
-                    if (decoded) {
-                        blitTileToViewport(cacheSlot->sprite, offsetX, offsetY);
-                        snprintf(cacheSlot->filePath, sizeof(cacheSlot->filePath),
-                                 "pmtiles %d/%d/%d", zoom, tileX, tileY);
-                        cacheSlot->isValid = true;
-                        tilesLoaded++;
-                        continue;
+                    bool decoded = false;
+                    if (MapPmTiles::readTile(zoom, tileX, tileY, &tileData, &tileLength)) {
+                        snprintf(source, sizeof(source), "pmtiles %d/%d/%d", zoom, tileX, tileY);
+                        decoded = decodeIntoSlot(source, [&](LGFX_Sprite& sprite) {
+                            return renderTileFromMemory(tileData, tileLength, sprite);
+                        });
                     }
+                    xSemaphoreGive(spriteMutex);
+                    if (decoded) continue;
                 }
 
-                // --- Then the tiles just downloaded, still in memory ---
+                // --- Then the tiles downloaded over Wi-Fi, still in memory ---
                 if (xSemaphoreTake(spriteMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
                     uint8_t* tileData = nullptr;
                     size_t tileLength = 0;
                     bool decoded = false;
                     if (MapTileFetch::findInMemory(zoom, tileX, tileY, &tileData, &tileLength)) {
-                        decoded = renderTileFromMemory(tileData, tileLength, *cacheSlot->sprite);
+                        snprintf(source, sizeof(source), "download %d/%d/%d", zoom, tileX, tileY);
+                        decoded = decodeIntoSlot(source, [&](LGFX_Sprite& sprite) {
+                            return renderTileFromMemory(tileData, tileLength, sprite);
+                        });
                         MapTileFetch::releaseMemoryTile();
                     }
                     xSemaphoreGive(spriteMutex);
-                    if (decoded) {
-                        blitTileToViewport(cacheSlot->sprite, offsetX, offsetY);
-                        snprintf(cacheSlot->filePath, sizeof(cacheSlot->filePath),
-                                 "download %d/%d/%d", zoom, tileX, tileY);
-                        cacheSlot->isValid = true;
-                        tilesLoaded++;
-                        continue;
-                    }
+                    if (decoded) continue;
                 }
 
                 // --- Then the z/x/y folders on SD ---
@@ -667,29 +676,17 @@ namespace MapEngine {
                     continue;
                 }
 
-                // Decode tile into the sprite provided by the cache slot
-                LGFX_Sprite* tileSprite = cacheSlot->sprite;
-                bool decoded = false;
                 if (xSemaphoreTake(spriteMutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
-                    decoded = renderTile(path, 0, 0, *tileSprite, (uint8_t)zoom);
+                    decodeIntoSlot(path, [&](LGFX_Sprite& sprite) {
+                        return renderTile(path, 0, 0, sprite, (uint8_t)zoom);
+                    });
                     xSemaphoreGive(spriteMutex);
-                }
-
-                if (decoded) {
-                    blitTileToViewport(tileSprite, offsetX, offsetY);
-                    // Validate the slot
-                    strncpy(cacheSlot->filePath, path, sizeof(cacheSlot->filePath) - 1);
-                    cacheSlot->filePath[sizeof(cacheSlot->filePath) - 1] = '\0';
-                    cacheSlot->isValid = true;
-                    tilesLoaded++;
-                } else {
-                    cacheSlot->isValid = false; // Ensure it's marked as invalid on failure
                 }
             }
         }
 
         // Activity heat layer, under the traces and station symbols drawn later
-        if (tilesLoaded > 0 && Config.display.heatMap) {
+        if (Config.display.heatMap) {   // also on the plain background (no tiles)
             MapHeat::paint((uint16_t*)map.getBuffer(), viewportW, viewportH,
                            centerLat, centerLon, zoom);
         }
