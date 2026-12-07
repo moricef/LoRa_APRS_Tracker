@@ -3,15 +3,31 @@
 
 #include <LovyanGFX.hpp>
 
+// GT911 driver whose init can be run again. LovyanGFX runs it once (its
+// _inited flag, protected, blocks later calls); after a wake where the GT911
+// came back at its other I2C address, setting the new address alone left
+// touch dead, while a fresh init at that address works (as at boot).
+class Touch_GT911_Reinit : public lgfx::Touch_GT911
+{
+public:
+    bool reinit(void)
+    {
+        _inited = false;
+        return init();
+    }
+};
+
 // Custom LGFX class for LILYGO T-Deck Plus
 class LGFX_TDeck : public lgfx::LGFX_Device
 {
     lgfx::Panel_ST7789 _panel_instance;
     lgfx::Bus_SPI      _bus_instance;
     lgfx::Light_PWM    _light_instance;
-    lgfx::Touch_GT911  _touch_instance;
+    Touch_GT911_Reinit _touch_instance;
 
 public:
+    bool reinitTouch(void) { return _touch_instance.reinit(); }
+
     LGFX_TDeck(void)
     {
         { // Configure bus control settings for ESP32-S3

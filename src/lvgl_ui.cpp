@@ -314,6 +314,64 @@ namespace LVGL_UI {
     return true;
   }
 
+#if defined(TTGO_T_DECK_PLUS) || defined(TTGO_T_DECK_GPS)
+  // Wakes the GT911 and checks that it did: high pulse on its interrupt line,
+  // then its product ID ("911") read until it answers, 200 ms at most, at
+  // either I2C address (0x14 / 0x5D; LovyanGFX probes both only at init);
+  // up to three pulses. Then its status register is cleared, as
+  // lora-aprs-pager does after its wake, and LovyanGFX gets the address that
+  // answered. A pulse alone left touch dead after some unlocks.
+  static void gt911Wake() {
+    auto *touch = tft.touch();
+    if (!touch) return;
+    auto cfg = touch->config();
+    const int current = cfg.i2c_addr;
+    const int other = (current == 0x14) ? 0x5D : 0x14;
+    const uint32_t start = millis();
+    int found = -1;
+    int pulses = 0;
+    while (found < 0 && pulses < 3) {
+      pulses++;
+      pinMode(TOUCH_INT_PIN, OUTPUT);
+      digitalWrite(TOUCH_INT_PIN, HIGH);
+      delay(8);
+      pinMode(TOUCH_INT_PIN, INPUT);
+      const uint32_t t0 = millis();
+      do {
+        delay(20);
+        for (int addr : {current, other}) {
+          uint8_t reg[2] = {0x81, 0x40};
+          uint8_t id[4] = {0};
+          if (lgfx::i2c::transactionWriteRead(cfg.i2c_port, addr, reg, 2, id, 4, cfg.freq).has_value() &&
+              id[0] == '9' && id[1] == '1' && id[2] == '1') {
+            found = addr;
+            break;
+          }
+        }
+      } while (found < 0 && millis() - t0 < 200);
+      if (found < 0) ESP_LOGW(TAG, "Touch wake: GT911 silent after pulse %d", pulses);
+    }
+    if (found < 0) {
+      ESP_LOGE(TAG, "Touch wake failed after %d pulses", pulses);
+      return;
+    }
+    if (found != current) {
+      // The GT911 restarted (its address is latched at restart): let it
+      // finish, then run LovyanGFX's touch init again at the new address.
+      cfg.i2c_addr = found;
+      touch->config(cfg);
+      delay(100);
+      const bool ok = tft.reinitTouch();
+      ESP_LOGI(TAG, "Touch re-initialised at 0x%02X%s", (int)touch->config().i2c_addr, ok ? "" : " (failed)");
+    } else {
+      static const uint8_t clearStatus[3] = {0x81, 0x4E, 0x00};   // GT911 status register
+      lgfx::i2c::transactionWrite(cfg.i2c_port, found, clearStatus, 3, cfg.freq);
+    }
+    ESP_LOGI(TAG, "Touch awake: GT911 at 0x%02X after %d pulse(s), %lu ms", found, pulses,
+             (unsigned long)(millis() - start));
+  }
+#endif
+
   static void displaySleep() {
     if (displaySleeping) return;
     displaySleeping = true;
@@ -337,35 +395,7 @@ namespace LVGL_UI {
     if (!displaySleeping) return;
     displaySleeping = false;
 #if defined(TTGO_T_DECK_PLUS) || defined(TTGO_T_DECK_GPS)
-    // Wake the GT911: high pulse on its interrupt line, then back to input
-    digitalWrite(TOUCH_INT_PIN, HIGH);
-    delay(8);
-    pinMode(TOUCH_INT_PIN, INPUT);
-    delay(80);
-    // Then talk to it once, as lora-aprs-pager does after its wake: clear its
-    // status register and look for it at both of its I2C addresses (0x14 /
-    // 0x5D; LovyanGFX probes both only at init). Without this step touch
-    // stayed dead after some unlocks; with it, it answered every time, at the
-    // same address so far.
-    if (auto *touch = tft.touch()) {
-      auto cfg = touch->config();
-      static const uint8_t clearStatus[3] = {0x81, 0x4E, 0x00};   // GT911 status register
-      const int current = cfg.i2c_addr;
-      const int other = (current == 0x14) ? 0x5D : 0x14;
-      int found = -1;
-      for (int addr : {current, other}) {
-        if (lgfx::i2c::transactionWrite(cfg.i2c_port, addr, clearStatus, 3, cfg.freq).has_value()) {
-          found = addr;
-          break;
-        }
-      }
-      if (found >= 0 && found != current) {
-        cfg.i2c_addr = found;
-        touch->config(cfg);
-      }
-      ESP_LOGI(TAG, "Touch awake: GT911 at 0x%02X (was 0x%02X)%s", found < 0 ? 0 : found, current,
-               found < 0 ? ", no answer" : "");
-    }
+    gt911Wake();
 #else
     if (auto *touch = tft.touch()) touch->wakeup();
 #endif
