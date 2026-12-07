@@ -80,6 +80,7 @@ void addOwnTracePoint() {
 
 static void map_refresh_timer_cb(lv_timer_t* timer) {
     if (!screen_map || lv_scr_act() != screen_map) return;
+    if (LVGL_UI::isDisplaySleeping()) return;   // locked: nothing to draw; redrawn at unlock
 
     // Map on screen: Wi-Fi is in use (tile downloads), keep it from auto-off
     WIFI_Utils::noteActivity();

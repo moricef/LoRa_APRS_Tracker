@@ -39,6 +39,7 @@ namespace LVGL_UI {
     void showWiFiEcoMode();  // Display WiFi eco mode popup
     void handleComposeKeyboard(char key);  // Handle physical keyboard for compose screen
     bool handleScreenLockKey(char key);  // Q then Space unlocks after eco timeout
+    bool isDisplaySleeping();            // locked: panel, touch and refresh off
     // Renders the active screen as a 16-bit BMP. Called from another task (web
     // server): waits up to timeoutMs for loop() to take the snapshot. The buffer
     // is reused by the next capture.

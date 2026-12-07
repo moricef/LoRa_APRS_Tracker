@@ -27,6 +27,9 @@ static const char *TAG = "Display";
 #include "board_pinout.h"
 #include "display.h"
 #include "TimeLib.h"
+#ifdef USE_LVGL_UI
+#include "lvgl_ui.h"
+#endif
 
 
 #ifdef HAS_TFT
@@ -254,6 +257,9 @@ bool        symbolAvailable         = true;
 
 void displaySetBrightness(uint8_t value) {
     #ifdef HAS_TFT
+    #ifdef USE_LVGL_UI
+    if (LVGL_UI::isDisplaySleeping()) return;   // locked: the screen stays off
+    #endif
     tft.setBrightness(value);
     #endif
 }

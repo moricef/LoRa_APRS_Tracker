@@ -115,6 +115,9 @@ static const uint32_t LOCK_HINT_MS = 3000;
 static bool lockHintRequested = false;
 static uint32_t lockHintUntil = 0;
 static lv_obj_t *lockHint = nullptr;
+// While locked the screen is really off: panel asleep, touch controller
+// asleep, LVGL refresh paused. Data keeps being updated in memory.
+static bool displaySleeping = false;
 
 // Note: Dashboard screen and labels are now in UIDashboard module (ui_dashboard.cpp)
 
@@ -150,8 +153,7 @@ static uint32_t lastTouchDebug = 0;
 static bool absorbTouchUntilRelease = false;   // absorbe le toucher de réveil jusqu'au relâchement
 static void touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
   uint16_t x, y;
-  if (screenLocked) {
-    if (tft.getTouch(&x, &y)) lockHintRequested = true;
+  if (screenLocked) {   // touch controller asleep: only Q then Space unlocks
     data->state = LV_INDEV_STATE_REL;
     return;
   }
@@ -306,6 +308,35 @@ namespace LVGL_UI {
     return true;
   }
 
+  static void displaySleep() {
+    if (displaySleeping) return;
+    displaySleeping = true;
+    lv_disp_t *disp = lv_disp_get_default();
+    if (disp && disp->refr_timer) lv_timer_pause(disp->refr_timer);
+    if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY) == pdTRUE) {
+      tft.sleep();
+      xSemaphoreGiveRecursive(spiMutex);
+    }
+    if (auto *touch = tft.touch()) touch->sleep();
+    ESP_LOGI(TAG, "Display asleep (panel, touch, refresh)");
+  }
+
+  static void displayWake() {
+    if (!displaySleeping) return;
+    displaySleeping = false;
+    if (auto *touch = tft.touch()) touch->wakeup();
+    if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY) == pdTRUE) {
+      tft.wakeup();
+      xSemaphoreGiveRecursive(spiMutex);
+    }
+    lv_disp_t *disp = lv_disp_get_default();
+    if (disp && disp->refr_timer) lv_timer_resume(disp->refr_timer);
+    lv_obj_invalidate(lv_scr_act());
+    lv_obj_invalidate(lv_layer_top());
+  }
+
+  bool isDisplaySleeping() { return displaySleeping; }
+
   static void hideLockHint() {
     lockHintUntil = 0;
     if (lockHint) lv_obj_add_flag(lockHint, LV_OBJ_FLAG_HIDDEN);
@@ -338,11 +369,15 @@ namespace LVGL_UI {
       }
       lv_obj_clear_flag(lockHint, LV_OBJ_FLAG_HIDDEN);
       lv_obj_move_foreground(lockHint);
-      if (!lockHintUntil) displaySetBrightness(screenBrightness);
+      if (!lockHintUntil) {
+        displayWake();
+        displaySetBrightness(screenBrightness);
+      }
       lockHintUntil = now + LOCK_HINT_MS;
     } else if (lockHintUntil && (int32_t)(now - lockHintUntil) >= 0) {
       hideLockHint();
       tft.setBrightness(0);
+      displaySleep();
     }
   }
 
@@ -369,6 +404,7 @@ namespace LVGL_UI {
       screenDimmed = false;
       lastActivityTime = now;
       absorbTouchUntilRelease = true;
+      displayWake();
       displaySetBrightness(screenBrightness);
       if (lv_scr_act() == MapState::screen_map) {
         setCpuFrequencyMhz(240);
@@ -729,6 +765,7 @@ namespace LVGL_UI {
         lockQPending = false;
 #endif
         tft.setBrightness(0); // Turn off backlight
+        if (screenLocked) displaySleep();
         // Reduce CPU to 80 MHz if on map screen
         if (lv_scr_act() == MapState::screen_map) {
           setCpuFrequencyMhz(80);
