@@ -25,6 +25,14 @@ This fork is based on the work of [CA2RXU](https://github.com/richonguzman/LoRa_
 > *Screenshots taken on a T-Deck Plus.*
 
 ---
+## What's New in v2.13.1+dev (development build)
+- **Whole 16 MB flash on the T-Deck Plus** - 8 MB for the program and 7.9 MB for internal files (was 3 MB and 0.9 MB, 12 MB unused). The configuration stored in the T-Deck is erased by this update: export it from the web configuration first.
+- **No SD card needed** - APRS symbols are built into the firmware. Without a card the map still shows stations, traces, halos and Wi-Fi tiles on a plain background. A card can be put in or pulled out while running.
+- **Scale bar and every zoom level** - A scale bar at the bottom left of the map; without a PMTiles archive, every zoom level from 4 to 17.
+- **Wi-Fi turns itself on for the map** - When tiles are missing the map connects to the configured network by itself (setting "Turn Wi-Fi on when the map needs tiles").
+- **Screen really off when locked** - Panel, touch controller and drawing are stopped until Q then Space.
+- **No more map freezes from the SD card** - A card failing writes could freeze the screen for seconds per downloaded tile; tile writes now stop after two failures.
+
 ## What's New in v2.13.0+dev (development build)
 - **Raster map only** - Vector maps (VectMaps, NPK) are no longer read. The map code is about 2,000 lines smaller and the memory it used now goes to the raster tile cache.
 - **PMTiles archive** - A whole region fits in one file, `/LoRa_Tracker/Maps/REGION/REGION.pmtiles`, with every zoom level it contains (for example Z4 to Z17).
@@ -229,6 +237,7 @@ You will find details about:
 - [IceNav-v3](https://github.com/jgauchia/IceNav-v3) - NAV format and vector rendering
 - [platy-aprs](https://github.com/oumike/platy-aprs) by Michael A. Cojocari - activity heat layer on the map
 - [wadamesh](https://github.com/ALLFATHER-BV/wadamesh) by ALLFATHER-BV - PMTiles archive reader for raster maps
+- [aprs-symbols](https://github.com/hessu/aprs-symbols) by Heikki Hannikainen, OH7LZB - APRS symbol set built into the firmware (see its COPYRIGHT for each symbol's origin)
 
 **Map data**: © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright)
 
