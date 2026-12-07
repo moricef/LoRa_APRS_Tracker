@@ -452,11 +452,13 @@ namespace STORAGE_Utils {
         fclose(f);
         buf[rd] = '\0';
 
+        // ArduinoJson 6 parses a mutable buffer in place (zero-copy): keys and
+        // values point into buf, so buf is freed only once everything is read.
         DynamicJsonDocument doc(4096);
         DeserializationError error = deserializeJson(doc, buf);
-        free(buf);
 
         if (error) {
+            free(buf);
             ESP_LOGE(TAG, "JSON parse error: %s", error.c_str());
             contactsLoaded = true;
             return contactsCache;
@@ -473,6 +475,7 @@ namespace STORAGE_Utils {
             }
         }
 
+        free(buf);
         ESP_LOGI(TAG, "Loaded %d contacts", contactsCache.size());
         contactsLoaded = true;
         return contactsCache;
@@ -1036,10 +1039,10 @@ const std::vector<String>& getLastFrames(int count) {
         buf[rd] = '\0';
 
         DynamicJsonDocument doc(4096);
-        DeserializationError error = deserializeJson(doc, buf);
-        free(buf);
+        DeserializationError error = deserializeJson(doc, buf);   // zero-copy: see loadContacts()
 
         if (error) {
+            free(buf);
             ESP_LOGE(TAG, "Stats JSON parse error: %s", error.c_str());
             return;
         }
@@ -1090,6 +1093,7 @@ const std::vector<String>& getLastFrames(int count) {
             }
         }
 
+        free(buf);
         ESP_LOGI(TAG, "Loaded %d station stats", stationStats.size());
     }
 
