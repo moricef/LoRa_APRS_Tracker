@@ -122,6 +122,16 @@ namespace MapPmTiles {
 
     bool isReady() { return ready; }
 
+    void reset() {
+        checked = false;
+        ready = false;
+        region_[0] = '\0';
+        dirs_.clear();
+        corruptLogged = false;
+        zoomCount_ = 0;
+        hasCenter_ = false;
+    }
+
     const int* zoomTable(int* count) {
         if (count) *count = zoomCount_;
         return zooms_;

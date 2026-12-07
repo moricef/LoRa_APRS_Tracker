@@ -14,6 +14,9 @@ namespace MapPmTiles {
     // True when the archive is usable.
     bool open(const char* region);
     bool isReady();
+    // Forgets the archive (SD card mounted or pulled out); open() probes again.
+    // Caller holds MapEngine::spriteMutex (directory cache).
+    void reset();
 
     // Zoom levels of the archive, min_zoom..max_zoom.
     const int* zoomTable(int* count);

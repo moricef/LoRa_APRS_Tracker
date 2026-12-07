@@ -161,6 +161,44 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
         lv_obj_set_pos(map_canvas, canvasX, canvasY);
     }
 
+    // A tile source appeared or disappeared (Wi-Fi connected, SD card mounted
+    // or pulled out). The map only asks for tiles when it renders: render again,
+    // after a new look for the region and its archive when the card changed.
+    static bool sourcesInit = false, lastWifi = false, lastSd = false;
+    static uint32_t lastMount = 0;
+    static bool sdChanged = false, sourcesChanged = false;
+    {
+        const bool wifiNow = WIFI_Utils::isConnected();
+        const bool sdNow = STORAGE_Utils::isSDAvailable();
+        const uint32_t mountNow = STORAGE_Utils::mountCount();
+        if (sourcesInit) {
+            if (wifiNow && !lastWifi) sourcesChanged = true;
+            if (sdNow != lastSd || mountNow != lastMount) sdChanged = sourcesChanged = true;
+        }
+        sourcesInit = true;
+        lastWifi = wifiNow;
+        lastSd = sdNow;
+        lastMount = mountNow;
+    }
+    if (sourcesChanged && !isScrollingMap && !redraw_in_progress && !viewportRenderPending) {
+        sourcesChanged = false;
+        if (sdChanged) {
+            sdChanged = false;
+            if (MapEngine::spriteMutex &&
+                xSemaphoreTake(MapEngine::spriteMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+                MapPmTiles::reset();
+                xSemaphoreGive(MapEngine::spriteMutex);
+            }
+            map_current_region = "";
+            MapTiles::discoverAndSetMapRegion();
+            MapPmTiles::open(map_current_region.c_str());
+            MapTiles::switchToRasterZoomTable();
+            ESP_LOGI(TAG, "SD card changed: map region '%s', archive %s",
+                     map_current_region.c_str(), MapPmTiles::isReady() ? "yes" : "no");
+        }
+        UIMapManager::redraw_map_canvas();
+    }
+
     // Tiles downloaded over Wi-Fi since the last frame: redraw to show them
     if (!isScrollingMap && !redraw_in_progress && !viewportRenderPending &&
         MapTileFetch::takeNewTiles()) {

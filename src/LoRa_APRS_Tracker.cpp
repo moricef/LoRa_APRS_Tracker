@@ -547,6 +547,7 @@ void loop() {
     }
 
     STORAGE_Utils::checkStatsSave();
+    STORAGE_Utils::checkSDCard();
 
     #ifdef USE_LVGL_UI
         LVGL_UI::loop();

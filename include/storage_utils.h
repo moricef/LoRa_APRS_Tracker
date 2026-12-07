@@ -84,6 +84,8 @@ namespace STORAGE_Utils {
 
     void    setup();
     bool    isSDAvailable();
+    void    checkSDCard();     // loop: mounts a card put in, unmounts a card pulled out
+    uint32_t mountCount();     // changes each time a card is mounted while running
 
     // Build full VFS path from a logical path
     // "/LoRa_Tracker/foo" → "/sd/LoRa_Tracker/foo"

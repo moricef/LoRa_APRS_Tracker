@@ -32,6 +32,7 @@
 #include "board_pinout.h"
 #include "storage_utils.h"
 #include "shared_spi_guard.h"
+#include "sd_logger.h"
 
 static const char *TAG = "Storage";
 
@@ -90,6 +91,94 @@ namespace STORAGE_Utils {
         }
     }
 
+    #ifdef BOARD_SDCARD_CS
+    #if defined(CROWPANEL_ADVANCE_35)
+    static SPIClass sdSPI(HSPI);
+    static SPIClass& sdBus() { return sdSPI; }
+    #else
+    static SPIClass& sdBus() { return SPI; }
+    #endif
+
+    // Is a card in the slot? One GO_IDLE_STATE (CMD0) at 400 kHz, about 1 ms,
+    // instead of a full mount attempt (about 2 s of driver retries without a
+    // card, all of it holding the shared bus). Caller holds the SPI guard.
+    static bool cardAnswers() {
+        #if defined(CROWPANEL_ADVANCE_35)
+            sdSPI.begin(BOARD_SDCARD_SCK, BOARD_SDCARD_MISO, BOARD_SDCARD_MOSI, BOARD_SDCARD_CS);
+        #else
+            SPI.begin(RADIO_SCLK_PIN, RADIO_MISO_PIN, RADIO_MOSI_PIN);
+        #endif
+        SPIClass& bus = sdBus();
+        pinMode(BOARD_SDCARD_CS, OUTPUT);
+        bus.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+        digitalWrite(BOARD_SDCARD_CS, HIGH);
+        for (int i = 0; i < 10; i++) bus.transfer(0xFF);          // >= 74 clocks, card deselected
+        digitalWrite(BOARD_SDCARD_CS, LOW);
+        static const uint8_t cmd0[6] = {0x40, 0, 0, 0, 0, 0x95};
+        for (uint8_t b : cmd0) bus.transfer(b);
+        uint8_t r1 = 0xFF;
+        for (int i = 0; i < 10 && (r1 & 0x80); i++) r1 = bus.transfer(0xFF);
+        digitalWrite(BOARD_SDCARD_CS, HIGH);
+        bus.transfer(0xFF);
+        bus.endTransaction();
+        return r1 == 0x01;                                        // idle state: a card is there
+    }
+
+    // Mounts the SD card. quiet: no warnings (periodic retry while no card).
+    static bool mountSDCard(bool quiet) {
+            bool sdMounted = false;
+            #if defined(CROWPANEL_ADVANCE_35)
+                // CrowPanel uses a different SPI bus for SD card
+                sdSPI.begin(BOARD_SDCARD_SCK, BOARD_SDCARD_MISO, BOARD_SDCARD_MOSI, BOARD_SDCARD_CS);
+                sdMounted = SD.begin(BOARD_SDCARD_CS, sdSPI, 20000000);
+                if (!sdMounted) {
+                    if (!quiet) ESP_LOGW(TAG, "SD init @20MHz failed, retry @10MHz");
+                    sdMounted = SD.begin(BOARD_SDCARD_CS, sdSPI, 10000000);
+                }
+                if (!sdMounted) {
+                    if (!quiet) ESP_LOGW(TAG, "SD init @10MHz failed, retry @4MHz");
+                    sdMounted = SD.begin(BOARD_SDCARD_CS, sdSPI, 4000000);
+                }
+            #else
+                SPI.begin(RADIO_SCLK_PIN, RADIO_MISO_PIN, RADIO_MOSI_PIN);
+                #if defined(TTGO_T_DECK_PLUS) || defined(TTGO_T_DECK_GPS)
+                // The display, SD and LoRa share the same physical bus on the
+                // T-Deck family. 10 MHz leaves more signal-integrity margin than
+                // the previous 20 MHz default, which could mount successfully
+                // and still fail during later writes with some cards/boards.
+                sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 10000000);
+                if (!sdMounted) {
+                    if (!quiet) ESP_LOGW(TAG, "SD init @10MHz failed, retry @4MHz");
+                    sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 4000000);
+                }
+                #else
+                sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 20000000);
+                if (!sdMounted) {
+                    if (!quiet) ESP_LOGW(TAG, "SD init @20MHz failed, retry @10MHz");
+                    sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 10000000);
+                }
+                if (!sdMounted) {
+                    if (!quiet) ESP_LOGW(TAG, "SD init @10MHz failed, retry @4MHz");
+                    sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 4000000);
+                }
+                #endif
+            #endif
+            if (!sdMounted) return false;
+            const uint8_t cardType = SD.cardType();
+            if (cardType == CARD_NONE) {
+                if (!quiet) ESP_LOGW(TAG, "No SD card inserted");
+                SD.end();
+                return false;
+            }
+            const char* typeStr = "UNKNOWN";
+            if (cardType == CARD_MMC) typeStr = "MMC";
+            else if (cardType == CARD_SD) typeStr = "SDSC";
+            else if (cardType == CARD_SDHC) typeStr = "SDHC";
+            ESP_LOGI(TAG, "SD card mounted (%s, %lluMB)", typeStr, SD.cardSize() / (1024 * 1024));
+            return true;
+    }
+    #endif
+
     void setup() {
         // Always init LittleFS as fallback (format on fail for first boot)
         if (!LittleFS.begin(true, "/littlefs", 10, "spiffs")) {
@@ -105,75 +194,69 @@ namespace STORAGE_Utils {
         }
 
         #ifdef BOARD_SDCARD_CS
-            bool sdMounted = false;
-            #if defined(CROWPANEL_ADVANCE_35)
-                // CrowPanel uses a different SPI bus for SD card
-                static SPIClass sdSPI(HSPI);
-                sdSPI.begin(BOARD_SDCARD_SCK, BOARD_SDCARD_MISO, BOARD_SDCARD_MOSI, BOARD_SDCARD_CS);
-                sdMounted = SD.begin(BOARD_SDCARD_CS, sdSPI, 20000000);
-                if (!sdMounted) {
-                    ESP_LOGW(TAG, "SD init @20MHz failed, retry @10MHz");
-                    sdMounted = SD.begin(BOARD_SDCARD_CS, sdSPI, 10000000);
+            {
+                SharedSpiGuard spiGuard(pdMS_TO_TICKS(1000));
+                sdAvailable = cardAnswers() && mountSDCard(false);   // empty slot: no 2 s of retries
+            }
+            if (sdAvailable) {
+                // Create directory structure
+                createDirectoryStructure();
+                // Load last 20 frames from SD into RAM cache
+                loadFramesFromSD();
+            } else {
+                ESP_LOGE(TAG, "SD card init failed, using LittleFS");
+            }
+        #else
+            ESP_LOGW(TAG, "No SD card support, using LittleFS");
+        #endif
+    }
+
+    // The card is looked for again while running (checkSDCard): a card put in
+    // after start-up is mounted, a card pulled out is unmounted. The T-Deck
+    // has no card-detect pin, so the card is probed over SPI.
+    static bool statsLoaded = false;
+    static uint32_t sdMountCount = 0;   // bumped at each mount after start-up
+
+    uint32_t mountCount() { return sdMountCount; }
+
+    void checkSDCard() {
+        #ifdef BOARD_SDCARD_CS
+            static uint32_t lastCheckMs = 0;
+            static uint8_t  readFailures = 0;
+            const uint32_t now = millis();
+            if (now - lastCheckMs < (sdAvailable ? 5000UL : 10000UL)) return;
+            lastCheckMs = now;
+
+            bool inserted = false;
+            {
+                SharedSpiGuard spiGuard(pdMS_TO_TICKS(100));
+                if (!spiGuard.acquired()) return;          // bus busy: next time
+                if (sdAvailable) {
+                    static uint8_t sector[512];            // static: off the loop stack
+                    if (SD.readRAW(sector, 0)) { readFailures = 0; return; }
+                    if (++readFailures < 2) return;        // one bad read is not a removal
+                    readFailures = 0;
+                    sdAvailable = false;
+                    SD.end();
+                    ESP_LOGW(TAG, "SD card removed");
+                    return;
                 }
-                if (!sdMounted) {
-                    ESP_LOGW(TAG, "SD init @10MHz failed, retry @4MHz");
-                    sdMounted = SD.begin(BOARD_SDCARD_CS, sdSPI, 4000000);
-                }
-            #else
-                SPI.begin(RADIO_SCLK_PIN, RADIO_MISO_PIN, RADIO_MOSI_PIN);
-                #if defined(TTGO_T_DECK_PLUS) || defined(TTGO_T_DECK_GPS)
-                // The display, SD and LoRa share the same physical bus on the
-                // T-Deck family. 10 MHz leaves more signal-integrity margin than
-                // the previous 20 MHz default, which could mount successfully
-                // and still fail during later writes with some cards/boards.
-                sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 10000000);
-                if (!sdMounted) {
-                    ESP_LOGW(TAG, "SD init @10MHz failed, retry @4MHz");
-                    sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 4000000);
-                }
-                #else
-                sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 20000000);
-                if (!sdMounted) {
-                    ESP_LOGW(TAG, "SD init @20MHz failed, retry @10MHz");
-                    sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 10000000);
-                }
-                if (!sdMounted) {
-                    ESP_LOGW(TAG, "SD init @10MHz failed, retry @4MHz");
-                    sdMounted = SD.begin(BOARD_SDCARD_CS, SPI, 4000000);
-                }
-                #endif
-            #endif
-            if (sdMounted) {
+                if (!cardAnswers()) return;                // empty slot: cheap check only
+                SD.end();
+                if (!mountSDCard(true)) return;
                 sdAvailable = true;
-                uint8_t cardType = SD.cardType();
-
-                if (cardType == CARD_NONE) {
-                    ESP_LOGW(TAG, "No SD card inserted");
-                    sdAvailable = false;
-                } else {
-                    const char* typeStr = "UNKNOWN";
-                    if (cardType == CARD_MMC) typeStr = "MMC";
-                    else if (cardType == CARD_SD) typeStr = "SDSC";
-                    else if (cardType == CARD_SDHC) typeStr = "SDHC";
-
-                    ESP_LOGI(TAG, "SD card mounted (%s, %lluMB)",
-                        typeStr, SD.cardSize() / (1024 * 1024));
-
-
-                    // Create directory structure
-                    createDirectoryStructure();
-
-                    // Load last 20 frames from SD into RAM cache
-                    loadFramesFromSD();
-                    }
-                    } else {
-                    ESP_LOGE(TAG, "SD card init failed, using LittleFS");
-                    sdAvailable = false;
-                    }
-                    #else
-                    ESP_LOGW(TAG, "No SD card support, using LittleFS");
-                    #endif
-                    }
+                sdMountCount++;
+                createDirectoryStructure();
+                ::mkdir(SD_MOUNT_POINT "/LoRa_Tracker/trace", 0775);
+                inserted = true;
+            }
+            if (inserted) {
+                ESP_LOGI(TAG, "SD card inserted");
+                if (!statsLoaded) loadStats();     // stats kept since boot are replaced by the card's
+                SD_Logger::init();
+            }
+        #endif
+    }
 
     bool isSDAvailable() {
         return sdAvailable;
@@ -935,6 +1018,7 @@ const std::vector<String>& getLastFrames(int count) {
             ESP_LOGW(TAG, "SPI bus busy, stats not loaded");
             return;
         }
+        statsLoaded = true;
 
         long fsize = vfs_filesize(STATS_FILE);
         if (fsize <= 0) {
