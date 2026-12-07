@@ -118,6 +118,12 @@ static lv_obj_t *lockHint = nullptr;
 // While locked the screen is really off: panel asleep, touch controller
 // asleep, LVGL refresh paused. Data keeps being updated in memory.
 static bool displaySleeping = false;
+#if defined(TTGO_T_DECK_PLUS) || defined(TTGO_T_DECK_GPS)
+// GT911 interrupt line. Not declared to LovyanGFX (pin_int = -1 in
+// LGFX_TDeck.h), so its Touch_GT911::sleep()/wakeup() cannot drive it:
+// held low while asleep, and a high pulse wakes the controller up.
+static const int TOUCH_INT_PIN = 16;
+#endif
 
 // Note: Dashboard screen and labels are now in UIDashboard module (ui_dashboard.cpp)
 
@@ -152,7 +158,7 @@ static void disp_flush_cb(lv_disp_drv_t *drv, const lv_area_t *area,
 static uint32_t lastTouchDebug = 0;
 static bool absorbTouchUntilRelease = false;   // absorbe le toucher de réveil jusqu'au relâchement
 static void touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
-  uint16_t x, y;
+  uint16_t x = 0, y = 0;
   if (screenLocked) {   // touch controller asleep: only Q then Space unlocks
     data->state = LV_INDEV_STATE_REL;
     return;
@@ -317,6 +323,12 @@ namespace LVGL_UI {
       tft.sleep();
       xSemaphoreGiveRecursive(spiMutex);
     }
+#if defined(TTGO_T_DECK_PLUS) || defined(TTGO_T_DECK_GPS)
+    // The GT911 takes its sleep command with its interrupt line held low
+    // (same order as lora-aprs-pager on the T-Deck): line low first.
+    pinMode(TOUCH_INT_PIN, OUTPUT);
+    digitalWrite(TOUCH_INT_PIN, LOW);
+#endif
     if (auto *touch = tft.touch()) touch->sleep();
     ESP_LOGI(TAG, "Display asleep (panel, touch, refresh)");
   }
@@ -324,7 +336,15 @@ namespace LVGL_UI {
   static void displayWake() {
     if (!displaySleeping) return;
     displaySleeping = false;
+#if defined(TTGO_T_DECK_PLUS) || defined(TTGO_T_DECK_GPS)
+    // Wake the GT911: high pulse on its interrupt line, then back to input
+    digitalWrite(TOUCH_INT_PIN, HIGH);
+    delay(8);
+    pinMode(TOUCH_INT_PIN, INPUT);
+    delay(80);
+#else
     if (auto *touch = tft.touch()) touch->wakeup();
+#endif
     if (spiMutex != NULL && xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY) == pdTRUE) {
       tft.wakeup();
       xSemaphoreGiveRecursive(spiMutex);
