@@ -75,6 +75,7 @@ public:
     bool    turn180;
     String  tileUrl;        // map tiles over Wi-Fi, {z}/{x}/{y} template; empty = off
     bool    heatMap;        // activity heat layer on the raster map
+    bool    mapWifi;        // the map turns Wi-Fi on by itself when a tile is missing
 };
 
 class GPSConfig {

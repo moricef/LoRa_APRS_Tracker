@@ -25,6 +25,8 @@ namespace MapTileFetch {
 
     // True once after one or more tiles were downloaded since the last call.
     bool takeNewTiles();
+    // True once after a tile was missing while Wi-Fi was off (map may turn it on)
+    bool takeWifiWanted();
 
 } // namespace MapTileFetch
 

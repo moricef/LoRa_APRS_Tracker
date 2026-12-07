@@ -55,6 +55,7 @@ namespace {
     QueueHandle_t   queue_      = nullptr;
     TaskHandle_t    task_       = nullptr;
     volatile bool   newTiles_   = false;
+    volatile bool   wifiWanted_ = false;      // a tile was missing while Wi-Fi was off
     Attempt         attempts_[kAttempts] = {};    // guarded by memMutex_
     int             attemptNext_ = 0;
 
@@ -310,7 +311,11 @@ namespace MapTileFetch {
     void request(uint8_t zoom, int tileX, int tileY) {
         if (tileX < 0 || tileY < 0) return;
         if (tileX >= (1 << zoom) || tileY >= (1 << zoom)) return;
-        if (Config.display.tileUrl.isEmpty() || !WIFI_Utils::isConnected()) return;
+        if (Config.display.tileUrl.isEmpty()) return;
+        if (!WIFI_Utils::isConnected()) {   // the map may turn Wi-Fi on (loop task)
+            wifiWanted_ = true;
+            return;
+        }
 
         const uint64_t key = keyOf(zoom, tileX, tileY);
         if (!start()) return;
@@ -364,6 +369,12 @@ namespace MapTileFetch {
             lastFound_ = -1;
         }
         xSemaphoreGive(memMutex_);
+    }
+
+    bool takeWifiWanted() {
+        if (!wifiWanted_) return false;
+        wifiWanted_ = false;
+        return true;
     }
 
     bool takeNewTiles() {

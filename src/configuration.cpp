@@ -89,6 +89,7 @@ bool Configuration::writeFile() {
         data["display"]["showSymbol"]               = display.showSymbol;
         data["display"]["tileUrl"]                  = display.tileUrl;
         data["display"]["heatMap"]                  = display.heatMap;
+        data["display"]["mapWifi"]                  = display.mapWifi;
 
         data["gpsConfig"]["strict3DFix"]            = gpsConfig.strict3DFix;
 
@@ -251,13 +252,15 @@ bool Configuration::readFile() {
             !data["display"].containsKey("turn180") ||
             !data["display"].containsKey("showSymbol") ||
             !data["display"].containsKey("tileUrl") ||
-            !data["display"].containsKey("heatMap")) needsRewrite = true;
+            !data["display"].containsKey("heatMap") ||
+            !data["display"].containsKey("mapWifi")) needsRewrite = true;
         display.ecoMode                 = data["display"]["ecoMode"] | false;
         display.timeout                 = data["display"]["timeout"] | 4;
         display.turn180                 = data["display"]["turn180"] | false;
         display.showSymbol              = data["display"]["showSymbol"] | true;
         display.tileUrl                 = data["display"]["tileUrl"] | "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
         display.heatMap                 = data["display"]["heatMap"] | true;
+        display.mapWifi                 = data["display"]["mapWifi"] | true;
 
         if (!data["gpsConfig"].containsKey("strict3DFix")) needsRewrite = true;
         gpsConfig.strict3DFix           = data["gpsConfig"]["strict3DFix"] | false;
@@ -482,6 +485,7 @@ void Configuration::setDefaultValues() {
     display.turn180                 = false;
     display.tileUrl                 = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
     display.heatMap                 = true;
+    display.mapWifi                 = true;
     display.showSymbol              = true;
 
     gpsConfig.strict3DFix           = false;

@@ -84,6 +84,8 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
 
     // Map on screen: Wi-Fi is in use (tile downloads), keep it from auto-off
     WIFI_Utils::noteActivity();
+    // Tiles missing while Wi-Fi is off: let the map turn it on
+    if (MapTileFetch::takeWifiWanted()) WIFI_Utils::startForMap();
 
     // Check async render completion (finalize pending render — no SD access)
     if (viewportRenderPending && MapEngine::mapEventGroup) {

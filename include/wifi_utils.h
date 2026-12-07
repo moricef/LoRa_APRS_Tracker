@@ -39,6 +39,7 @@ namespace WIFI_Utils {
     String getStatusLine();
     bool startAPModeNonBlocking();
     void noteActivity();                // map shown or web request: keeps Wi-Fi from auto-off
+    void startForMap();                 // map missing tiles: turn Wi-Fi on (Config.display.mapWifi)
     String getAPName();
 
 }

@@ -35,6 +35,7 @@
 #endif
 
 extern Configuration        Config;
+extern bool                 bluetoothActive;   // LoRa_APRS_Tracker.cpp
 
 static const char *TAG = "WiFi";
 
@@ -307,6 +308,26 @@ namespace WIFI_Utils {
 
     void noteActivity() {
         wifiLastActivityMs = millis();
+    }
+
+    // The map turns Wi-Fi on by itself when a tile is missing (Config.display.mapWifi).
+    // Not when Bluetooth is on (they would fight for the radio), and not more than
+    // once every 5 minutes, so that no reachable network does not mean endless tries.
+    void startForMap() {
+        static uint32_t lastAutoStartMs = 0;
+        if (!Config.display.mapWifi || !WiFiUserDisabled || bluetoothActive) return;
+        bool haveNetwork = false;
+        for (const WiFi_AP& ap : Config.wifiAPs) if (ap.ssid != "") haveNetwork = true;
+        if (!haveNetwork) return;
+        const uint32_t now = millis();
+        if (lastAutoStartMs && now - lastAutoStartMs < 5UL * 60000UL) return;
+        lastAutoStartMs = now;
+
+        ESP_LOGI(TAG, "Turned on by the map (tiles missing)");
+        WiFiUserDisabled = false;
+        WiFiEcoMode = false;
+        wifiRetryCount = 0;
+        startStationMode();
     }
 
     // Switches station Wi-Fi off when it is of no use, so that forgetting to

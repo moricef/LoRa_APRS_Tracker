@@ -310,6 +310,7 @@ namespace WEB_Utils {
         Config.display.showSymbol               = request->hasParam("display.showSymbol", true);
         Config.display.tileUrl                  = getParamStringSafe("display.tileUrl", Config.display.tileUrl);
         Config.display.heatMap                  = request->hasParam("display.heatMap", true);
+        Config.display.mapWifi                  = request->hasParam("display.mapWifi", true);
 
         //  Bluetooth
         Config.bluetooth.active                 = request->hasParam("bluetooth.active", true);
