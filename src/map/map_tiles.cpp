@@ -36,6 +36,7 @@
 #include "map_coordinate_math.h"
 #include "storage_utils.h"
 #include "shared_spi_guard.h"
+#include "map_internal.h"   // psram_new
 #include "ui_map_manager.h"  // For spiMutex, MAP_TILE_SIZE, MAP_SPRITE_SIZE
 
 using namespace MapState;
@@ -64,6 +65,7 @@ static bool symbolCacheInitialized = false;
 // PNG decoder state (file-scope, used only by pngSymbolCallback)
 static bool pngFileOpened = false;
 static uint8_t* symbolCombinedBuffer = nullptr;  // Target buffer for PNG decode
+static PNG* symbolDecoder = nullptr;             // Decoder currently filling symbolCombinedBuffer
 // Use the shared PSRAM decoder for symbol loading.
 
 // Tile preload task state
@@ -147,9 +149,9 @@ static int pngSymbolCallback(PNGDRAW* pDraw) {
             memset(alphaRow, 255, SYMBOL_SIZE);
         }
 #if LV_COLOR_16_SWAP
-        MapEngine::sharedPNG->getLineAsRGB565(pDraw, rgb565Row, PNG_RGB565_BIG_ENDIAN, 0x00000000);
+        symbolDecoder->getLineAsRGB565(pDraw, rgb565Row, PNG_RGB565_BIG_ENDIAN, 0x00000000);
 #else
-        MapEngine::sharedPNG->getLineAsRGB565(pDraw, rgb565Row, PNG_RGB565_LITTLE_ENDIAN, 0x00000000);
+        symbolDecoder->getLineAsRGB565(pDraw, rgb565Row, PNG_RGB565_LITTLE_ENDIAN, 0x00000000);
 #endif
     }
     return 1;
@@ -203,7 +205,60 @@ namespace MapTiles {
         ESP_LOGI(TAG, "Symbol cache initialized");
     }
 
+    // APRS symbols packed into the firmware (tools/pack_symbols.py)
+    extern "C" const uint8_t embeddedSymbols[] asm("_binary_symbols24_bin_start");
+    extern "C" const uint8_t embeddedSymbolsEnd[] asm("_binary_symbols24_bin_end");
+
+    static bool findEmbeddedSymbol(char table, char symbol, const uint8_t** data, int* length) {
+        const size_t size = embeddedSymbolsEnd - embeddedSymbols;
+        if (size < 6 || memcmp(embeddedSymbols, "SYM1", 4) != 0) return false;
+        const uint16_t count = embeddedSymbols[4] | (embeddedSymbols[5] << 8);
+        for (uint16_t i = 0; i < count; i++) {
+            const uint8_t* e = embeddedSymbols + 6 + i * 10;
+            if (e + 10 > embeddedSymbolsEnd) return false;
+            if (e[0] != (uint8_t)table || e[1] != (uint8_t)symbol) continue;
+            const uint32_t offset = e[2] | (e[3] << 8) | (e[4] << 16) | ((uint32_t)e[5] << 24);
+            const uint32_t len    = e[6] | (e[7] << 8) | (e[8] << 16) | ((uint32_t)e[9] << 24);
+            if (offset + len > size) return false;
+            *data = embeddedSymbols + offset;
+            *length = (int)len;
+            return true;
+        }
+        return false;
+    }
+
+    // Decodes a symbol PNG held in flash; no SD or SPI access
+    static uint8_t* loadEmbeddedSymbol(char table, char symbol) {
+        const uint8_t* png = nullptr;
+        int pngLength = 0;
+        if (!findEmbeddedSymbol(table, symbol, &png, &pngLength)) return nullptr;
+
+        const size_t totalSize = SYMBOL_SIZE * SYMBOL_SIZE * (sizeof(uint16_t) + 1);
+        uint8_t* combined = (uint8_t*)ps_malloc(totalSize);
+        if (!combined) return nullptr;
+        memset(combined, 0, totalSize);
+
+        // Own decoder: the shared one may be decoding a tile on the render
+        // task at the same moment. Symbols are only loaded from the UI task.
+        static PNG* symbolPNG = nullptr;
+        if (!symbolPNG) symbolPNG = psram_new<PNG>();
+        if (!symbolPNG) { free(combined); return nullptr; }
+        symbolCombinedBuffer = combined;
+        symbolDecoder = symbolPNG;
+        bool ok = false;
+        if (symbolPNG->openRAM((uint8_t*)png, pngLength, pngSymbolCallback) == PNG_SUCCESS) {
+            ok = symbolPNG->decode(nullptr, 0) == PNG_SUCCESS;
+            symbolPNG->close();
+        }
+        symbolCombinedBuffer = nullptr;
+        if (!ok) { free(combined); return nullptr; }
+        return combined;
+    }
+
     uint8_t* loadSymbolFromSD(char table, char symbol) {
+        // Symbols built into the firmware first; the SD card is only a fallback
+        if (uint8_t* embedded = loadEmbeddedSymbol(table, symbol)) return embedded;
+
         String tableName = (table == '/') ? "primary" : "alternate";
         char hexCode[3];
         snprintf(hexCode, sizeof(hexCode), "%02X", (uint8_t)symbol);
@@ -240,6 +295,7 @@ namespace MapTiles {
             symbolCombinedBuffer = nullptr;
             return nullptr;
         }
+        symbolDecoder = MapEngine::sharedPNG;
         int rc = MapEngine::sharedPNG->open(path.c_str(), pngOpenFile, pngCloseFile,
                                 pngReadFile, pngSeekFile, pngSymbolCallback);
         if (rc == PNG_SUCCESS && pngFileOpened) {

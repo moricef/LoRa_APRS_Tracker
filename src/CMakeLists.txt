@@ -14,3 +14,4 @@ target_add_binary_data(${COMPONENT_TARGET} "${CMAKE_SOURCE_DIR}/data_embed/boots
 target_add_binary_data(${COMPONENT_TARGET} "${CMAKE_SOURCE_DIR}/data_embed/favicon.png.gz" TEXT)
 target_add_binary_data(${COMPONENT_TARGET} "${CMAKE_SOURCE_DIR}/data_embed/github-sponsors.png.gz" TEXT)
 target_add_binary_data(${COMPONENT_TARGET} "${CMAKE_SOURCE_DIR}/data_embed/paypalme.png.gz" TEXT)
+target_add_binary_data(${COMPONENT_TARGET} "${CMAKE_SOURCE_DIR}/data_embed/symbols24.bin" BINARY)
