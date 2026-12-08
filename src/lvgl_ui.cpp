@@ -318,9 +318,8 @@ namespace LVGL_UI {
   // Wakes the GT911 and checks that it did: high pulse on its interrupt line,
   // then its product ID ("911") read until it answers, 200 ms at most, at
   // either I2C address (0x14 / 0x5D; LovyanGFX probes both only at init);
-  // up to three pulses. Then its status register is cleared, as
-  // lora-aprs-pager does after its wake, and LovyanGFX gets the address that
-  // answered. A pulse alone left touch dead after some unlocks.
+  // up to three pulses. Then LovyanGFX's touch init is run again at the
+  // address that answered. A pulse alone left touch dead after some unlocks.
   static void gt911Wake() {
     auto *touch = tft.touch();
     if (!touch) return;
@@ -355,18 +354,15 @@ namespace LVGL_UI {
       ESP_LOGE(TAG, "Touch wake failed after %d pulses", pulses);
       return;
     }
-    if (found != current) {
-      // The GT911 restarted (its address is latched at restart): let it
-      // finish, then run LovyanGFX's touch init again at the new address.
-      cfg.i2c_addr = found;
-      touch->config(cfg);
-      delay(100);
-      const bool ok = tft.reinitTouch();
-      ESP_LOGI(TAG, "Touch re-initialised at 0x%02X%s", (int)touch->config().i2c_addr, ok ? "" : " (failed)");
-    } else {
-      static const uint8_t clearStatus[3] = {0x81, 0x4E, 0x00};   // GT911 status register
-      lgfx::i2c::transactionWrite(cfg.i2c_port, found, clearStatus, 3, cfg.freq);
-    }
+    // After a long sleep the GT911 can restart instead of just waking, at
+    // either address (latched at restart); a restart at the same address
+    // cannot be told apart, and only a fresh LovyanGFX touch init brought
+    // touch back after one. So: let it finish, then init again, every wake.
+    cfg.i2c_addr = found;
+    touch->config(cfg);
+    delay(100);
+    const bool ok = tft.reinitTouch();
+    ESP_LOGI(TAG, "Touch re-initialised at 0x%02X%s", (int)touch->config().i2c_addr, ok ? "" : " (failed)");
     ESP_LOGI(TAG, "Touch awake: GT911 at 0x%02X after %d pulse(s), %lu ms", found, pulses,
              (unsigned long)(millis() - start));
   }
