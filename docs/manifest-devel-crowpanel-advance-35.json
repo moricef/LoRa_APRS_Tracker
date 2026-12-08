@@ -1,6 +1,6 @@
 {
   "name": "LoRa APRS Tracker - CrowPanel Advance 3.5 (Development)",
-  "version": "2.13.1+dev (2026-12-07)",
+  "version": "2.13.1+dev (2026-12-08)",
   "new_install_prompt_erase": true,
   "builds": [
     {
