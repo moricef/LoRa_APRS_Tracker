@@ -550,9 +550,8 @@ namespace STATION_Utils {
             previousHeading = currentHeading;
             lastTxDistance  = 0.0;
 
-            // Add own position to GPS trace on map + GPX recording
+            // GPX recording (the map trace is fed by UIMapManager::updateOwnPosition())
             #ifdef USE_LVGL_UI
-                UIMapManager::addOwnTracePoint();
                 GPXWriter::addPoint(lastTxLat, lastTxLng,
                                     gpsFix.alt.whole, gpsHdop(), gpsFix.speed_kph());
             #endif

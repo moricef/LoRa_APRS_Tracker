@@ -7,6 +7,7 @@
 #ifdef USE_LVGL_UI
 
 #include "trace_sd.h"
+#include "storage_utils.h"
 #include <SD.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
@@ -28,6 +29,13 @@ static int cacheCount    = 0;
 static int cacheCapacity = 0;
 static constexpr int CACHE_GROW_STEP = 512;  // Grow by 512 records (6 KB) at a time
 static constexpr int CACHE_MAX       = 32768; // ~384 KB max — well within PSRAM
+
+// Points waiting to be written to the SD file (see appendPoint)
+static constexpr int      PENDING_MAX       = 64;      // 768 bytes
+static constexpr uint32_t FLUSH_INTERVAL_MS = 60000;
+static TraceRecord pending[PENDING_MAX];
+static int         pendingCount = 0;
+static uint32_t    lastFlushMs  = 0;
 
 // Grow cache in PSRAM if needed. Returns true if space is available.
 static bool ensureCacheSpace() {
@@ -103,16 +111,30 @@ namespace TraceSD {
             cache[cacheCount++] = rec;
         }
 
-        // 2. Append to SD (persistent)
-        if (spiMutex == NULL || xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+        // 2. Queue for the SD file, written in one block once a minute (or when
+        // the queue is full): far fewer accesses to the bus shared with the
+        // display than one open/append/close per point. A power cut loses at
+        // most the last minute of the file; the PSRAM cache above is complete.
+        pending[pendingCount++] = rec;
+        const uint32_t now = millis();
+        if (pendingCount < PENDING_MAX && now - lastFlushMs < FLUSH_INTERVAL_MS) return;
+        lastFlushMs = now;
+
+        if (!STORAGE_Utils::isSDAvailable()) {   // no card: memory cache only
+            pendingCount = 0;
             return;
+        }
+        if (spiMutex == NULL || xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+            if (pendingCount >= PENDING_MAX) pendingCount = 0;   // bus busy and queue full: drop
+            return;                                              // otherwise retry next point
         }
         File file = SD.open(TRACE_PATH, FILE_APPEND);
         if (file) {
-            file.write((const uint8_t*)&rec, sizeof(rec));
+            file.write((const uint8_t*)pending, pendingCount * sizeof(TraceRecord));
             file.close();
         }
         xSemaphoreGiveRecursive(spiMutex);
+        pendingCount = 0;
     }
 
     int readViewport(float minLat, float maxLat, float minLon, float maxLon,

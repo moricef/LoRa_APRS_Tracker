@@ -56,7 +56,9 @@ namespace UIMapManager {
     // State variables now in MapState namespace (map_state.h)
     void redraw_map_canvas();
     void create_map_screen();
-    void addOwnTracePoint();
+    // Own filtered position and trace, every 500 ms; called from the main loop
+    // so that they are kept up to date whatever the screen, locked or not
+    void updateOwnPosition();
 
 } // namespace UIMapManager
 

@@ -80,6 +80,7 @@ static const char *TAG = "Main";
 #ifdef USE_LVGL_UI
 #include "lvgl_ui.h"
 #include "trace_sd.h"
+#include "ui_map_manager.h"
 #endif
 
 
@@ -550,6 +551,7 @@ void loop() {
     STORAGE_Utils::checkSDCard();
 
     #ifdef USE_LVGL_UI
+        UIMapManager::updateOwnPosition();   // own position and trace, any screen
         LVGL_UI::loop();
     #endif
 

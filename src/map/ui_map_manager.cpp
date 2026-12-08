@@ -2,7 +2,7 @@
  * Offline map tile display with stations using LVGL
  *
  * After refactoring (Steps 1-5), this file only contains:
- *   - addOwnTracePoint()     — public wrapper
+ *   - updateOwnPosition()    — own position and trace, main loop, any screen
  *   - map_refresh_timer_cb() — 50ms poll timer
  *   - redraw_map_canvas()    — enqueue async render
  *   - create_map_screen()    — build LVGL screen + initial sync render
@@ -61,16 +61,33 @@ void redraw_map_canvas();
 #define MAP_REFRESH_INTERVAL 50  // 50ms (polls RENDER_DONE + periodic station refresh)
 
 // =============================================================================
-// Public wrapper — add own trace point from external modules (e.g., station_utils)
+// Own position (filtered) and trace, every 500 ms from the main loop, whatever
+// the screen shown and with the screen locked. The map only displays them.
 // =============================================================================
 
-void addOwnTracePoint() {
+static bool ownPositionMoved = false;   // set here, taken by map_refresh_timer_cb
+
+void updateOwnPosition() {
+    static uint32_t lastMs = 0;
+    const uint32_t now = millis();
+    if (now - lastMs < 500) return;
+    lastMs = now;
+
+    const double oldLat = gpsFilter.getOwnLat();
+    const double oldLon = gpsFilter.getOwnLon();
+
+    gpsFilter.updateFilteredOwnPosition(gpsFix);
     if (gpsFilter.addOwnTracePoint(gpsFix)) {
-        double lat, lon;
-        if (gpsFilter.getUiPosition(&lat, &lon)) {
-            TraceSD::appendPoint((float)lat, (float)lon, millis());
+        double tLat, tLon;
+        if (gpsFilter.getUiPosition(&tLat, &tLon)) {
+            TraceSD::appendPoint((float)tLat, (float)tLon, now);
         }
     }
+
+    // Moved by at least ~1 m (avoid float noise)
+    const double dLat = gpsFilter.getOwnLat() - oldLat;
+    const double dLon = gpsFilter.getOwnLon() - oldLon;
+    if (dLat * dLat + dLon * dLon > 1e-10) ownPositionMoved = true;
 }
 
 // =============================================================================
@@ -80,44 +97,33 @@ void addOwnTracePoint() {
 
 static void map_refresh_timer_cb(lv_timer_t* timer) {
     if (!screen_map || lv_scr_act() != screen_map) return;
-    if (LVGL_UI::isDisplaySleeping()) return;   // locked: nothing to draw; redrawn at unlock
+    const bool locked = LVGL_UI::isDisplaySleeping();
 
-    // Map on screen: Wi-Fi is in use (tile downloads), keep it from auto-off
-    WIFI_Utils::noteActivity();
-    // Tiles missing while Wi-Fi is off: let the map turn it on
-    if (MapTileFetch::takeWifiWanted()) WIFI_Utils::startForMap();
+    if (!locked) {
+        // Map on screen: Wi-Fi is in use (tile downloads), keep it from auto-off
+        WIFI_Utils::noteActivity();
+        // Tiles missing while Wi-Fi is off: let the map turn it on
+        if (MapTileFetch::takeWifiWanted()) WIFI_Utils::startForMap();
 
-    // Check async render completion (finalize pending render — no SD access)
-    if (viewportRenderPending && MapEngine::mapEventGroup) {
-        EventBits_t bits = xEventGroupGetBits(MapEngine::mapEventGroup);
-        if (bits & MAP_EVENT_RENDER_DONE) {
-            MapRender::applyRenderedViewport();
+        // Check async render completion (finalize pending render — no SD access)
+        if (viewportRenderPending && MapEngine::mapEventGroup) {
+            EventBits_t bits = xEventGroupGetBits(MapEngine::mapEventGroup);
+            if (bits & MAP_EVENT_RENDER_DONE) {
+                MapRender::applyRenderedViewport();
+            }
         }
     }
 
-    // 1. Update smoothed own position and trace every 500ms (10 × 50ms)
-    // Runs even in eco mode — GPS trace collection must continue with screen off.
+    // 1. Own position moved (updated by updateOwnPosition() from the main loop):
+    // refresh every 500ms (10 × 50ms)
     static uint16_t gpsUpdateCounter = 0;
     bool positionChanged = false;
 
     if (++gpsUpdateCounter >= 10) {
         gpsUpdateCounter = 0;
 
-        double oldLat = gpsFilter.getOwnLat();
-        double oldLon = gpsFilter.getOwnLon();
-
-        gpsFilter.updateFilteredOwnPosition(gpsFix);
-        if (gpsFilter.addOwnTracePoint(gpsFix)) {
-            double tLat, tLon;
-            if (gpsFilter.getUiPosition(&tLat, &tLon)) {
-                TraceSD::appendPoint((float)tLat, (float)tLon, millis());
-            }
-        }
-
-        // Trigger UI refresh if filtered position moved by at least ~1m (avoid float noise spam)
-        double dLat = gpsFilter.getOwnLat() - oldLat;
-        double dLon = gpsFilter.getOwnLon() - oldLon;
-        if (dLat * dLat + dLon * dLon > 1e-10) {  // ~1m threshold
+        if (ownPositionMoved) {
+            ownPositionMoved = false;
             positionChanged = true;
         }
         // When following GPS and moving (1.5–150 km/h), force 500ms recenter cadence.
@@ -128,9 +134,11 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
         }
     }
 
-    // Screen off (eco mode) — GPS collected above, skip all rendering and SD access.
+    // Screen off (eco mode) or locked — own position and trace are kept up to
+    // date by updateOwnPosition(); skip all rendering and SD access, the map
+    // is redrawn at unlock.
     // setCpuFrequencyMhz(80) needs a quiet SPI bus to avoid corrupting the SD card.
-    if (screenDimmed) return;
+    if (screenDimmed || locked) return;
 
     // Inertia handling — apply momentum when finger is not on screen
     if (!isScrollingMap && (velocityX != 0.0f || velocityY != 0.0f)) {
