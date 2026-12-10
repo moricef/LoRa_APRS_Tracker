@@ -149,6 +149,13 @@ extern bool gpsIsActive;
 
 void setup() {
     Serial.begin(115200);
+    #if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+    // Native USB (HWCDC): when the PC is plugged in but does not empty the
+    // buffer (seen after a replug without a terminal), each write waited up to
+    // 100 ms, again and again, and the main loop stalled (keyboard, touch).
+    // 0 = never wait: what does not fit is dropped.
+    Serial.setTxTimeoutMs(0);
+    #endif
 
     // Silence GPIO 14 warning spam: Arduino Core 3 warns on every digitalRead()
     // of an unconfigured pin, and checkFlashlight() reads pin 14 in each loop.
