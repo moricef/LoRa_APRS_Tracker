@@ -7,16 +7,18 @@
 // Downloads map tiles that are neither in the region archive nor in its folders,
 // while Wi-Fi is connected, from the Config.display.tileUrl template
 // ({z}/{x}/{y}). The last tiles stay in PSRAM and are drawn from there; each
-// tile is also written to /LoRa_Tracker/Maps/Online/z/x/y.png as the offline
-// cache, whatever the region (there may be none). At most one request every 500 ms; a tile is asked for again only
-// 2 minutes after its last attempt.
-// Folder of the downloaded tiles under /LoRa_Tracker/Maps; never taken as a region.
+// tile is also written to the SD card as the offline cache: in the region
+// folder /LoRa_Tracker/Maps/<REGION>/z/x/y.png, or /LoRa_Tracker/Maps/Online/
+// z/x/y.png when there is no region. At most one request every 500 ms.
+// Folder of the downloaded tiles without a region; never taken as a region.
 #define MAP_ONLINE_DIR "Online"
 
 namespace MapTileFetch {
 
     // Queues z/x/y for download. Non-blocking; called from the render task.
-    void request(uint8_t zoom, int tileX, int tileY);
+    // region: folder under /LoRa_Tracker/Maps to save the tile in; empty or
+    // null = MAP_ONLINE_DIR.
+    void request(uint8_t zoom, int tileX, int tileY, const char* region);
 
     // A tile downloaded recently, still in memory. On true the buffer is locked
     // until releaseMemoryTile(); call it right after decoding.

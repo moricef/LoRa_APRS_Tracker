@@ -36,6 +36,7 @@ namespace {
         uint8_t  zoom;
         int32_t  x;
         int32_t  y;
+        char     dir[64];   // folder under /LoRa_Tracker/Maps: the region, or MAP_ONLINE_DIR
     };
 
     struct Attempt {
@@ -183,11 +184,12 @@ namespace {
         SharedSpiGuard spiGuard(pdMS_TO_TICKS(2000));
         if (!spiGuard.acquired() || !STORAGE_Utils::isSDAvailable()) return false;
 
-        mkdir(SD_MOUNT_POINT "/LoRa_Tracker/Maps/" MAP_ONLINE_DIR, 0775);
-        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/" MAP_ONLINE_DIR "/%u", (unsigned)r.zoom);
+        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s", r.dir);
         mkdir(dir, 0775);
-        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/" MAP_ONLINE_DIR "/%u/%ld",
-                 (unsigned)r.zoom, (long)r.x);
+        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%u", r.dir, (unsigned)r.zoom);
+        mkdir(dir, 0775);
+        snprintf(dir, sizeof(dir), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%u/%ld",
+                 r.dir, (unsigned)r.zoom, (long)r.x);
         mkdir(dir, 0775);
         snprintf(path, sizeof(path), "%s/%ld.png", dir, (long)r.y);
         snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -328,7 +330,7 @@ namespace {
 
 namespace MapTileFetch {
 
-    void request(uint8_t zoom, int tileX, int tileY) {
+    void request(uint8_t zoom, int tileX, int tileY, const char* region) {
         if (tileX < 0 || tileY < 0) return;
         if (tileX >= (1 << zoom) || tileY >= (1 << zoom)) return;
         if (Config.display.tileUrl.isEmpty()) return;
@@ -352,6 +354,7 @@ namespace MapTileFetch {
         r.zoom = zoom;
         r.x = tileX;
         r.y = tileY;
+        snprintf(r.dir, sizeof(r.dir), "%s", (region && region[0]) ? region : MAP_ONLINE_DIR);
         if (xQueueSend(queue_, &r, 0) != pdTRUE) {   // full: asked again on a later render
             xSemaphoreGive(memMutex_);
             return;

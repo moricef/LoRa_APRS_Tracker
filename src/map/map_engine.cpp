@@ -672,7 +672,7 @@ namespace MapEngine {
 
                 if (!found) {
                     // Neither archive nor folders: download it if Wi-Fi is up
-                    MapTileFetch::request(zoom, tileX, tileY);
+                    MapTileFetch::request(zoom, tileX, tileY, region);
                     continue;
                 }
 
