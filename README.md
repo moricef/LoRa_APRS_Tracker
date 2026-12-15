@@ -1,5 +1,7 @@
 # LoRa APRS Tracker - LVGL UI Edition
 
+[Experimental LACF 3.0.0-dev.2 setup and tests](test/lacf_host/README.md)
+
 ![PlatformIO](https://img.shields.io/badge/PlatformIO-ready-orange)
 ![Version](https://img.shields.io/badge/version-2.11.3-blue)
 ![License](https://img.shields.io/badge/license-GPL-green)

@@ -26,6 +26,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include "notification_utils.h"
+#include "lacf_tracker.h"
 #include "bluetooth_utils.h"
 #include "storage_utils.h"
 #include "nav_types.h"   // PSRAMAllocator (cache d'apercus en PSRAM)
@@ -1382,13 +1383,15 @@ namespace MSG_Utils {
                     String digiHeader = (digiColon > 0) ? packet.text.substring(0, digiColon) : packet.text;
                     bool aliasAlreadyUsed = (digiHeader.indexOf(Config.lora.digipeatAlias + "*") != -1);
 
-                    if (digipeaterActive && lastReceivedPacket.addressee != currentBeacon->callsign && !aliasAlreadyUsed) {
+                    // In test mode the main loop already handled the same packet.
+                    const bool handled = Config.lora.txFormat == TrackerLacf::FORMAT && Config.lora.repeaterMode;
+                    if (digipeaterActive && !handled && lastReceivedPacket.addressee != currentBeacon->callsign && !aliasAlreadyUsed) {
                         String digipeatedPacket = APRSPacketLib::generateDigipeatedPacket(packet.text, currentBeacon->callsign, Config.lora.digipeatAlias);
                         if (digipeatedPacket == "X") {
                             ESP_LOGW(TAG, "Packet won't be Repeated (Missing WIDEn-N)");
                         } else {
                             delay(500);
-                            LoRa_Utils::sendNewPacket(digipeatedPacket);
+                            LoRa_Utils::repeatPacket(digipeatedPacket, packet, currentBeacon->callsign);
                         }
                     }
                     lastHeardTracker = lastReceivedPacket.sender;
