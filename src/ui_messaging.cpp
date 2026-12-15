@@ -27,6 +27,31 @@
 
 static const char *TAG = "UIMessaging";
 
+// Conversation lines "ts,ACK,MM" record that the peer acknowledged our
+// message number MM. Outgoing lines keep "text{MM" for that match.
+static std::vector<String> ackedNumbers(const std::vector<String>& messages) {
+    std::vector<String> acked;
+    for (const auto& m : messages) {
+        int c1 = m.indexOf(',');
+        if (c1 > 0 && m.substring(c1 + 1, c1 + 5) == "ACK,") acked.push_back(m.substring(c1 + 5));
+    }
+    return acked;
+}
+
+static bool isAckLine(const char* comma1) { return strncmp(comma1 + 1, "ACK,", 4) == 0; }
+
+// Text shown for an outgoing message: without its "{MM", with a check mark
+// once MM is acknowledged.
+static String outgoingText(const char* content, const std::vector<String>& acked) {
+    String text(content);
+    int brace = text.lastIndexOf('{');
+    if (brace < 0) return text;
+    String number = text.substring(brace + 1);
+    text = text.substring(0, brace);
+    if (std::find(acked.begin(), acked.end(), number) != acked.end()) text += "  " LV_SYMBOL_OK;
+    return text;
+}
+
 // External variables
 extern Configuration Config;
 extern SemaphoreHandle_t spiMutex;
@@ -656,6 +681,7 @@ static void refresh_conversation_messages() {
     lv_obj_clean(conversation_list);
 
     std::vector<String> messages = MSG_Utils::getMessagesForContact(current_conversation_callsign);
+    const std::vector<String> acked = ackedNumbers(messages);
 
     if (messages.size() == 0) {
         lv_obj_t *empty = lv_label_create(conversation_list);
@@ -671,6 +697,7 @@ static void refresh_conversation_messages() {
             if (!comma2) continue;
 
             // Check direction (between comma1 and comma2)
+            if (isAckLine(comma1)) continue;   // delivery mark, not a bubble
             bool isOutgoing = (strncmp(comma1 + 1, "OUT", 3) == 0);
             const char* content = comma2 + 1;
 
@@ -704,7 +731,8 @@ static void refresh_conversation_messages() {
             }
 
             lv_obj_t *msg_label = lv_label_create(bubble);
-            lv_label_set_text(msg_label, content);  // Direct pointer, no String copy
+            if (isOutgoing) lv_label_set_text(msg_label, outgoingText(content, acked).c_str());
+            else lv_label_set_text(msg_label, content);  // Direct pointer, no String copy
             lv_label_set_long_mode(msg_label, LV_LABEL_LONG_WRAP);
             lv_obj_set_width(msg_label, lv_pct(100));
             lv_obj_set_style_text_color(msg_label, lv_color_hex(0xffffff), 0);
@@ -803,6 +831,7 @@ static void create_conversation_screen(const String &callsign) {
 
     // Load and display messages
     std::vector<String> messages = MSG_Utils::getMessagesForContact(callsign);
+    const std::vector<String> acked = ackedNumbers(messages);
 
     if (messages.size() == 0) {
         lv_obj_t *empty = lv_label_create(conversation_list);
@@ -818,6 +847,7 @@ static void create_conversation_screen(const String &callsign) {
             if (!comma2) continue;
 
             // Check direction (between comma1 and comma2)
+            if (isAckLine(comma1)) continue;   // delivery mark, not a bubble
             bool isOutgoing = (strncmp(comma1 + 1, "OUT", 3) == 0);
             const char* content = comma2 + 1;
 
@@ -851,7 +881,8 @@ static void create_conversation_screen(const String &callsign) {
             }
 
             lv_obj_t *msg_label = lv_label_create(bubble);
-            lv_label_set_text(msg_label, content);  // Direct pointer, no String copy
+            if (isOutgoing) lv_label_set_text(msg_label, outgoingText(content, acked).c_str());
+            else lv_label_set_text(msg_label, content);  // Direct pointer, no String copy
             lv_label_set_long_mode(msg_label, LV_LABEL_LONG_WRAP);
             lv_obj_set_width(msg_label, lv_pct(100));
             lv_obj_set_style_text_color(msg_label, lv_color_hex(0xffffff), 0);

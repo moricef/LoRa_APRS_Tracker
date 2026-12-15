@@ -178,6 +178,17 @@ namespace MSG_Utils {
         replyAckPeers.push_back(std::make_pair(station, number));
     }
 
+    // Once our message carrying AA is acked, the peer has its ack: later
+    // messages go out as "{MM}" again (replyacks.txt: AA is the outstanding ack).
+    static void clearReplyAck(const String& station) {
+        for (auto it = replyAckPeers.begin(); it != replyAckPeers.end(); ++it) {
+            if (it->first == station) {
+                replyAckPeers.erase(it);
+                return;
+            }
+        }
+    }
+
     static String pendingReplyAck(const String& station) {
         for (const auto& entry : replyAckPeers) {
             if (entry.first == station) return entry.second;
@@ -524,7 +535,20 @@ namespace MSG_Utils {
 
     // Save message to conversation file (per-contact)
     // Format: TIMESTAMP,DIRECTION,MESSAGE
+    static void saveConversationLine(const String& callsign, const String& message, const String& direction);
+
     void saveToConversation(const String& callsign, const String& message, bool outgoing) {
+        saveConversationLine(callsign, message, outgoing ? "OUT" : "IN");
+    }
+
+    // "TIMESTAMP,ACK,MM": the peer acknowledged our message number MM. Not a
+    // bubble: the conversation marks the outgoing "text{MM" line as delivered.
+    static void markAcked(const String& station, const String& number) {
+        if (number.length() > 0) saveConversationLine(station, number, "ACK");
+        clearReplyAck(station);
+    }
+
+    static void saveConversationLine(const String& callsign, const String& message, const String& direction) {
         SharedSpiGuard spiGuard(pdMS_TO_TICKS(2000));
         if (!spiGuard.acquired()) {
             ESP_LOGW(TAG, "SPI bus busy, conversation not saved");
@@ -547,7 +571,6 @@ namespace MSG_Utils {
 
         // Sanitize callsign for filename (remove SSID dashes, etc)
         String filename = "/conversations/" + callsign + ".txt";
-        String direction = outgoing ? "OUT" : "IN";
 
         // Deduplication: check if last message is identical (same direction + content)
         // This prevents saving duplicate messages from retransmissions (up to 10 per APRS spec)
@@ -628,6 +651,11 @@ namespace MSG_Utils {
     // On se positionne sur les derniers octets pour eviter de parcourir tout le
     // fichier ; si ce fragment ne contient aucune ligne complete (message unique
     // tres long), on relit depuis le debut.
+    static bool isAckLine(const String& line) {
+        int c1 = line.indexOf(',');
+        return c1 > 0 && line.substring(c1 + 1, c1 + 5) == "ACK,";
+    }
+
     static String readLastLine(const String& filename) {
         SharedSpiGuard spiGuard(pdMS_TO_TICKS(2000));
         if (!spiGuard.acquired()) return String();
@@ -642,7 +670,7 @@ namespace MSG_Utils {
         while (f.available()) {
             line = f.readStringUntil('\n');
             line.trim();
-            if (line.length() > 0) last = line;
+            if (line.length() > 0 && !isAckLine(line)) last = line;
         }
 
         // Repli : le fragment de fin etait inexploitable
@@ -651,7 +679,7 @@ namespace MSG_Utils {
             while (f.available()) {
                 line = f.readStringUntil('\n');
                 line.trim();
-                if (line.length() > 0) last = line;
+                if (line.length() > 0 && !isAckLine(line)) last = line;
             }
         }
         f.close();
@@ -1443,6 +1471,7 @@ namespace MSG_Utils {
                             if (ackCallsignRequest == lastReceivedPacket.sender && ackNumberRequest == REPLY_ACK_Utils::ackedNumber(lastReceivedPacket.payload.substring(lastReceivedPacket.payload.indexOf("ack") + 3))) {
                                 outputAckRequestBuffer.erase(outputAckRequestBuffer.begin());
                                 ackRequestState = false;
+                                markAcked(ackCallsignRequest, ackNumberRequest);
                             }
                         }
                         if (lastReceivedPacket.payload.indexOf("{") >= 0) {
@@ -1455,6 +1484,7 @@ namespace MSG_Utils {
                                     !outputAckRequestBuffer.empty()) {
                                     outputAckRequestBuffer.erase(outputAckRequestBuffer.begin());
                                     ackRequestState = false;
+                                    markAcked(ackCallsignRequest, ackNumberRequest);
                                 }
                             }
                             // Exact copy of the number, "ackMM}AA" for reply-ack (step 4).
