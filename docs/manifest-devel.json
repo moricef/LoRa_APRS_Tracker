@@ -1,6 +1,6 @@
 {
   "name": "LoRa APRS Tracker - T-Deck Plus 433MHz (Development)",
-  "version": "2.13.1+dev (2026-12-08)",
+  "version": "2.13.1+dev-LACF3d2 (2026-12-15)",
   "new_install_prompt_erase": true,
   "builds": [
     {
