@@ -23,6 +23,7 @@
 #include <PNGdec.h>         // Defines 'local' as static — LVGL already parsed above
 #include <vector>
 #include <climits>
+#include <algorithm>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
@@ -594,36 +595,171 @@ namespace MapTiles {
         }
     }
 
-    void discoverAndSetMapRegion() {
-        if (!map_current_region.isEmpty()) return;
+    // Regions: the folders of /LoRa_Tracker/Maps except Online, each with the
+    // area it covers: the bounds in its PMTiles archive header (fixed, never
+    // grown by downloads), else the extent of its tile folders at their lowest
+    // zoom. The region used is the smallest one that contains the map center;
+    // none = no region. Downloads go to the region only if it has an archive,
+    // else to Online, so a folder-only region never grows.
+    struct RegionInfo {
+        char  name[64];
+        float minLat, minLon, maxLat, maxLon;
+        bool  hasArchive;
+    };
+    static constexpr int kMaxRegions = 8;
+    static RegionInfo regions_[kMaxRegions];
+    static int  regionCount_ = 0;
+    static bool regionsScanned_ = false;
+    static bool currentWritable_ = false;
 
-        ESP_LOGI(TAG, "Discovering map region...");
-        if (spiMutex != NULL &&
-            xSemaphoreTakeRecursive(spiMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
-            if (STORAGE_Utils::isSDAvailable()) {
-                DIR* mapsDir = opendir(SD_MOUNT_POINT "/LoRa_Tracker/Maps");
-                if (mapsDir) {
-                    struct dirent* entry;
-                    while ((entry = readdir(mapsDir)) != nullptr) {
-                        if (entry->d_type == DT_DIR && entry->d_name[0] != '.' &&
-                            strcmp(entry->d_name, MAP_ONLINE_DIR) != 0) {   // downloaded tiles, not a region
-                            map_current_region = String(entry->d_name);
-                            ESP_LOGI(TAG, "Region: %s", map_current_region.c_str());
-                            break;
-                        }
-                    }
-                    closedir(mapsDir);
-                } else {
-                    ESP_LOGE(TAG, "Cannot open /LoRa_Tracker/Maps");
-                }
+    static int32_t readI32le(const uint8_t* p) {
+        return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+    }
+
+    // Bounds from the PMTiles v3 header: min lon/lat at bytes 102/106, max lon/lat
+    // at 110/114, int32 x 1e7. Caller holds the SPI guard.
+    static bool archiveBounds(const char* region, RegionInfo& r) {
+        char path[160];
+        snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%s.pmtiles", region, region);
+        FILE* f = fopen(path, "rb");
+        if (!f) return false;
+        uint8_t h[127];
+        const bool ok = fread(h, 1, sizeof(h), f) == sizeof(h);
+        fclose(f);
+        if (!ok || memcmp(h, "PMTiles", 7) != 0 || h[7] != 3) return false;
+        r.minLon = readI32le(h + 102) / 1e7f;
+        r.minLat = readI32le(h + 106) / 1e7f;
+        r.maxLon = readI32le(h + 110) / 1e7f;
+        r.maxLat = readI32le(h + 114) / 1e7f;
+        return r.minLat < r.maxLat && r.minLon < r.maxLon;
+    }
+
+    // Bounds from the tile folders at their lowest zoom. Caller holds the SPI guard.
+    static bool folderBounds(const char* region, RegionInfo& r) {
+        char path[160];
+        snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s", region);
+        DIR* d = opendir(path);
+        if (!d) return false;
+        int zoom = INT_MAX;
+        struct dirent* e;
+        while ((e = readdir(d)) != nullptr) {
+            if (e->d_type == DT_DIR && e->d_name[0] >= '0' && e->d_name[0] <= '9') {
+                const int z = atoi(e->d_name);
+                if (z < zoom) zoom = z;
             }
-            xSemaphoreGiveRecursive(spiMutex);
-        } else {
-            ESP_LOGE(TAG, "Cannot get SPI mutex for region discovery");
         }
+        closedir(d);
+        if (zoom == INT_MAX || zoom > 20) return false;
 
-        if (map_current_region.isEmpty())
-            ESP_LOGW(TAG, "No map region found on SD");
+        snprintf(path, sizeof(path), SD_MOUNT_POINT "/LoRa_Tracker/Maps/%s/%d", region, zoom);
+        int xMin = INT_MAX, xMax = INT_MIN, yMin = INT_MAX, yMax = INT_MIN;
+        DIR* zd = opendir(path);
+        if (!zd) return false;
+        while ((e = readdir(zd)) != nullptr) {
+            if (e->d_type != DT_DIR || e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+            const int x = atoi(e->d_name);
+            char xPath[192];
+            if (snprintf(xPath, sizeof(xPath), "%s/%s", path, e->d_name) >= (int)sizeof(xPath)) continue;
+            DIR* xd = opendir(xPath);
+            if (!xd) continue;
+            struct dirent* ye;
+            while ((ye = readdir(xd)) != nullptr) {
+                if (ye->d_type != DT_REG || ye->d_name[0] < '0' || ye->d_name[0] > '9') continue;
+                const int y = atoi(ye->d_name);
+                if (x < xMin) xMin = x;
+                if (x > xMax) xMax = x;
+                if (y < yMin) yMin = y;
+                if (y > yMax) yMax = y;
+            }
+            closedir(xd);
+        }
+        closedir(zd);
+        if (xMin > xMax) return false;
+        // Tile corners: top-left of the first tile, bottom-right of the last
+        MapMath::tileToLatLon(xMin, yMin, zoom, &r.maxLat, &r.minLon);
+        MapMath::tileToLatLon(xMax + 1, yMax + 1, zoom, &r.minLat, &r.maxLon);
+        return r.minLat < r.maxLat && r.minLon < r.maxLon;
+    }
+
+    static void scanRegions() {
+        regionCount_ = 0;
+        regionsScanned_ = true;
+        SharedSpiGuard spiGuard(pdMS_TO_TICKS(1000));
+        if (!spiGuard.acquired() || !STORAGE_Utils::isSDAvailable()) return;
+        DIR* mapsDir = opendir(SD_MOUNT_POINT "/LoRa_Tracker/Maps");
+        if (!mapsDir) {
+            ESP_LOGW(TAG, "No /LoRa_Tracker/Maps folder");
+            return;
+        }
+        struct dirent* entry;
+        while ((entry = readdir(mapsDir)) != nullptr && regionCount_ < kMaxRegions) {
+            if (entry->d_type != DT_DIR || entry->d_name[0] == '.' ||
+                strcmp(entry->d_name, MAP_ONLINE_DIR) == 0) continue;   // downloaded tiles, not a region
+            RegionInfo& r = regions_[regionCount_];
+            snprintf(r.name, sizeof(r.name), "%s", entry->d_name);
+            // Area = archive bounds; the folder extent only for a region without archive
+            r.hasArchive = archiveBounds(r.name, r);
+            if (!r.hasArchive && !folderBounds(r.name, r)) {
+                ESP_LOGW(TAG, "Region %s: no archive and no tiles, ignored", r.name);
+                continue;
+            }
+            ESP_LOGI(TAG, "Region %s (%s): lat %.3f..%.3f lon %.3f..%.3f", r.name,
+                     r.hasArchive ? "archive" : "folders, read only",
+                     r.minLat, r.maxLat, r.minLon, r.maxLon);
+            regionCount_++;
+        }
+        closedir(mapsDir);
+    }
+
+    bool currentRegionWritable() {
+        return currentWritable_;
+    }
+
+    void forgetRegions() {
+        regionsScanned_ = false;
+        regionCount_ = 0;
+        currentWritable_ = false;
+        if (MapEngine::spriteMutex &&
+            xSemaphoreTake(MapEngine::spriteMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+            MapPmTiles::reset();
+            xSemaphoreGive(MapEngine::spriteMutex);
+        }
+        map_current_region = "";
+    }
+
+    bool updateRegionForCenter(float lat, float lon) {
+        if (!regionsScanned_) scanRegions();
+        int chosen = -1;
+        if (lat == 0.0f && lon == 0.0f) {
+            if (regionCount_ > 0) chosen = 0;   // no position yet: first region
+        } else {
+            float bestArea = 0.0f;
+            for (int i = 0; i < regionCount_; i++) {
+                const RegionInfo& r = regions_[i];
+                if (lat < r.minLat || lat > r.maxLat || lon < r.minLon || lon > r.maxLon) continue;
+                const float area = (r.maxLat - r.minLat) * (r.maxLon - r.minLon);
+                if (chosen < 0 || area < bestArea) { chosen = i; bestArea = area; }   // smallest wins
+            }
+        }
+        const char* name = chosen >= 0 ? regions_[chosen].name : "";
+        currentWritable_ = chosen >= 0 && regions_[chosen].hasArchive;
+        if (map_current_region == name) return false;
+
+        // The render task reads the archive under spriteMutex: switch only when
+        // it is free, else keep the current region until the next redraw.
+        // No mutex yet: the render task is not running.
+        if (MapEngine::spriteMutex) {
+            if (xSemaphoreTake(MapEngine::spriteMutex, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+            MapPmTiles::reset();
+            xSemaphoreGive(MapEngine::spriteMutex);
+        } else {
+            MapPmTiles::reset();
+        }
+        map_current_region = name;
+        MapPmTiles::open(name);
+        switchToRasterZoomTable();
+        ESP_LOGI(TAG, "Region now '%s' (archive %s)", name, MapPmTiles::isReady() ? "yes" : "no");
+        return true;
     }
 
     // -------------------------------------------------------------------------
