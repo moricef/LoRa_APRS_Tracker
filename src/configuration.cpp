@@ -20,6 +20,7 @@
 #include <ArduinoJson.h>
 #include <LittleFS.h>
 #include "configuration.h"
+#include "lacf_tracker.h"
 #include "lora_utils.h"
 #include "smartbeacon_utils.h"
 #include "board_pinout.h"
@@ -336,7 +337,7 @@ bool Configuration::readFile() {
         lora.digipeatAlias              = data["loraConfig"]["digipeatAlias"] | "WIDE1-1";
         if (!data["loraConfig"].containsKey("txFormat")) needsRewrite = true;
         lora.txFormat                   = data["loraConfig"]["txFormat"] | 0;
-        if (lora.txFormat < 0 || lora.txFormat > 2) lora.txFormat = 0;
+        if (lora.txFormat < 0 || (lora.txFormat > 2 && lora.txFormat != TrackerLacf::FORMAT)) lora.txFormat = 0;
 
         if (!data["telemetry"].containsKey("active") ||
             !data["telemetry"].containsKey("sendTelemetry") ||

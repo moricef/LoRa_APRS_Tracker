@@ -20,9 +20,12 @@
 #define LORA_UTILS_H_
 
 #include <Arduino.h>
+#include <vector>
 
 struct ReceivedLoRaPacket {
     String  text;
+    uint8_t frameType = 1;
+    std::vector<uint8_t> lacfFrame;
     int     rssi;
     float   snr;
     int     freqError;
@@ -55,7 +58,8 @@ namespace LoRa_Utils {
     DataRateConfig getDataRateConfig(int dataRate);
     int getNextDataRate(int currentDataRate);
     void setup();
-    void sendNewPacket(const String& newPacket);
+    void sendNewPacket(const String& newPacket, bool beacon = false);
+    void repeatPacket(const String& newPacket, const ReceivedLoRaPacket& received, const String& call);
     void wakeRadio();
     ReceivedLoRaPacket receiveFromSleep();
     ReceivedLoRaPacket receivePacket();

@@ -533,7 +533,7 @@ namespace STATION_Utils {
         #else
             displayShow("<<< TX >>>", "", packet, 100);
         #endif
-        LoRa_Utils::sendNewPacket(packet);
+        LoRa_Utils::sendNewPacket(packet, true);
 
         // Upload to APRS-IS if connected
         if (APRS_IS_Utils::isConnected()) {

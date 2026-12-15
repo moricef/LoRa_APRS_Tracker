@@ -29,6 +29,9 @@
 #include "board_pinout.h"
 #include "lora_utils.h"
 #include "native_aprs.h"
+#include "lacf_tracker.h"
+
+extern bool digipeaterActive;
 #include "display.h"
 #include "station_utils.h"
 #include "storage_utils.h"
@@ -305,6 +308,9 @@ namespace LoRa_Utils {
     }
 
     void setup() {
+        if (Config.lora.txFormat == TrackerLacf::FORMAT && !LACF::start()) {
+            ESP_LOGE(TAG, "LACF codec unavailable");
+        }
         #ifdef CROWPANEL_ADVANCE_35
             // Switch IO45 to LOW to activate Wireless Module header instead of internal MIC
             // IO9 and IO10 are shared between I2S Mic and SPI Radio
@@ -423,7 +429,15 @@ namespace LoRa_Utils {
     // with its RXT block as a v2 trailer, so every consumer sees what a text
     // frame would have given; a text frame keeps the behaviour of
     // readData(String&), which stops at the first zero byte.
-    static String payloadToText(uint8_t* data, size_t length) {
+    static String payloadToText(uint8_t* data, size_t length, ReceivedLoRaPacket& received) {
+        if (length >= 3 && data[0] == 0x3c && data[1] == 0xff && data[2] == 3) {
+            std::string text;
+            if (Config.lora.txFormat != TrackerLacf::FORMAT ||
+                !TrackerLacf::receive(data, length, text)) return "";
+            received.frameType = 3;
+            received.lacfFrame.assign(data, data + length);
+            return String("\x3c\xff\x01") + text.c_str();
+        }
         if (NATIVE_APRS::isNativeFrame(data, length)) {
             std::string tnc2;
             std::vector<NATIVE_APRS::RxtTuple> rxt;
@@ -431,6 +445,7 @@ namespace LoRa_Utils {
                 ESP_LOGW(TAG, "Native frame not decodable (%u bytes)", (unsigned)length);
                 return "";
             }
+            received.frameType = 2;
             ESP_LOGI(TAG, "Native frame %u bytes", (unsigned)length);
             return String("\x3c\xff\x01") + NATIVE_APRS::toText(tnc2, rxt).c_str();
         }
@@ -439,12 +454,12 @@ namespace LoRa_Utils {
     }
 
     // Raw read: a native frame contains zero bytes, which readData(String&) would cut at.
-    static int readPayload(String& text) {
+    static int readPayload(String& text, ReceivedLoRaPacket& received) {
         uint8_t buffer[256];
         size_t length = radio.getPacketLength();
         if (length > sizeof(buffer) - 1) length = sizeof(buffer) - 1;
         int state = radio.readData(buffer, length);
-        if (state == RADIOLIB_ERR_NONE) text = payloadToText(buffer, length);
+        if (state == RADIOLIB_ERR_NONE) text = payloadToText(buffer, length, received);
         return state;
     }
 
@@ -460,8 +475,41 @@ namespace LoRa_Utils {
         return frame;
     }
 
-    void sendNewPacket(const String& newPacket) {
+    static void sendPacket(const String& newPacket, bool beacon,
+                           const ReceivedLoRaPacket* received, const String& call) {
         if (!loraInitOk) return;
+        static uint32_t lastAnnouncement = 0;
+        static bool announced = false;
+        bool sendingCapability = false;
+        int format = Config.lora.txFormat;
+        std::vector<uint8_t> native;
+        if (received && format == TrackerLacf::FORMAT) {
+            if (received->frameType == 3) {
+                if (!TrackerLacf::repeat(received->lacfFrame, newPacket.c_str(), call.c_str(), native)) return;
+            } else {
+                format = received->frameType == 2 ? 1 : 0;
+            }
+        } else if (format == TrackerLacf::FORMAT) {
+            if (beacon && currentLoRaType && (!announced || millis() - lastAnnouncement >= 3600000UL)) {
+                const auto& profile = *currentLoRaType;
+                uint8_t cap[4];
+                const int role = (Config.lora.repeaterMode || digipeaterActive) ? 2 : 1;
+                if (LACF::capability(role, profile.spreadingFactor, profile.signalBandwidth,
+                                     profile.codingRate4, profile.power, profile.frequency, cap)) {
+                    sendingCapability = TrackerLacf::originate(newPacket.c_str(), native, cap);
+                }
+            }
+            if (!sendingCapability && !TrackerLacf::originate(newPacket.c_str(), native)) return;
+        }
+        if (format == 1 || format == 2) {
+            native = nativeFrame(newPacket);
+            if (native.empty()) {
+                if (received && Config.lora.txFormat == TrackerLacf::FORMAT) return;
+                ESP_LOGW(TAG, "Native: sent as text, packet cannot be encoded");
+            }
+        }
+        if (received && Config.lora.txFormat == TrackerLacf::FORMAT &&
+            format == 0 && newPacket.length() > 252) return;
         ESP_LOGI(TAG, "Tx ---> %s", newPacket.c_str());
         /*logger.log(logging::LoggerLevel::LOGGER_LEVEL_WARN, "LoRa","Send data: %s", newPacket.c_str());
         ESP_LOGE(TAG,"Send data: %s", newPacket.c_str());
@@ -480,27 +528,28 @@ namespace LoRa_Utils {
         if (spiMutex) xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY);
         loraSpiBegin();
 
-        std::vector<uint8_t> native;
-        if (Config.lora.txFormat != 0) {
-            native = nativeFrame(newPacket);
-            if (native.empty()) ESP_LOGW(TAG, "Native: sent as text, packet cannot be encoded");
-        }
         int state;
-        if (Config.lora.txFormat == 1 && !native.empty()) {
+        if ((format == 1 || format == TrackerLacf::FORMAT) && !native.empty()) {
             state = radio.transmit(native.data(), native.size());
         } else {
             state = radio.transmit("\x3c\xff\x01" + newPacket);
-            if (state == RADIOLIB_ERR_NONE && Config.lora.txFormat == 2 && !native.empty()) {
+            if (state == RADIOLIB_ERR_NONE && format == 2 && !native.empty()) {
                 state = radio.transmit(native.data(), native.size());
             }
         }
         if (!native.empty()) {
-            ESP_LOGI(TAG, "Native Tx %u bytes (text frame %u bytes)", (unsigned)native.size(), (unsigned)(newPacket.length() + 3));
+            ESP_LOGI(TAG, "%s Tx %u bytes (text frame %u bytes)",
+                     format == TrackerLacf::FORMAT ? "LACF" : "Native",
+                     (unsigned)native.size(), (unsigned)(newPacket.length() + 3));
         }
         transmitFlag = true;
         loraSpiEnd();
         if (spiMutex) xSemaphoreGiveRecursive(spiMutex);
         if (state == RADIOLIB_ERR_NONE) {
+            if (sendingCapability) {
+                announced = true;
+                lastAnnouncement = millis();
+            }
             STORAGE_Utils::updateTxStats();
         } else {
             ESP_LOGE(TAG, "Tx failed, code %d", state);
@@ -513,6 +562,14 @@ namespace LoRa_Utils {
             delay(Config.ptt.postDelay);
             digitalWrite(Config.ptt.io_pin, Config.ptt.reverse ? HIGH : LOW);
         }
+    }
+
+    void sendNewPacket(const String& newPacket, bool beacon) {
+        sendPacket(newPacket, beacon, nullptr, "");
+    }
+
+    void repeatPacket(const String& newPacket, const ReceivedLoRaPacket& received, const String& call) {
+        sendPacket(newPacket, false, &received, call);
     }
 
     void wakeRadio() {
@@ -532,7 +589,7 @@ namespace LoRa_Utils {
         String packet = "";
         if (spiMutex) xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY);
         loraSpiBegin();
-        int state = readPayload(packet);
+        int state = readPayload(packet, receivedLoraPacket);
         if (state == RADIOLIB_ERR_NONE) {
             receivedLoraPacket.text       = packet;
             receivedLoraPacket.rssi       = radio.getRSSI();
@@ -568,7 +625,7 @@ namespace LoRa_Utils {
                 while (digitalRead(RADIO_BUSY_PIN) && (millis() - busyWaitStart < 500)) {
                     yield();
                 }
-                int state = readPayload(packet);
+                int state = readPayload(packet, receivedLoraPacket);
                 #ifdef HAS_SX1262
                 radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_NONE);  // re-arm single-shot RX
                 #else

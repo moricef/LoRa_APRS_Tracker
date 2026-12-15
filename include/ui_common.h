@@ -13,8 +13,8 @@
 // Version Info
 // =============================================================================
 
-#define UI_VERSION "2.13.1+dev"
-#define UI_VERSION_DATE "2026-12-08"
+#define UI_VERSION "2.13.1+dev-LACF3d2"
+#define UI_VERSION_DATE "2026-12-15"
 
 // =============================================================================
 // Display Constants
