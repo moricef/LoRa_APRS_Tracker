@@ -6,6 +6,7 @@
 #include "map_engine.h"
 #include "map_pmtiles.h"
 #include "map_tile_fetch.h"
+#include "map_tiles.h"
 #include "map_heat.h"
 #include "configuration.h"
 extern Configuration Config;
@@ -672,7 +673,9 @@ namespace MapEngine {
 
                 if (!found) {
                     // Neither archive nor folders: download it if Wi-Fi is up
-                    MapTileFetch::request(zoom, tileX, tileY, region);
+                    // Into the region only if it has an archive (fixed area), else Online
+                    MapTileFetch::request(zoom, tileX, tileY,
+                                          MapTiles::currentRegionWritable() ? region : nullptr);
                     continue;
                 }
 

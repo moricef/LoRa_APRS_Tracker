@@ -22,6 +22,7 @@
 #include "map_tiles.h"
 #include "map_engine.h"
 #include "map_coordinate_math.h"
+#include "gps_math.h"
 #include "station_utils.h"
 #include "configuration.h"
 #include "ui_map_manager.h"  // For MAP_TILE_SIZE, MAP_SPRITE_SIZE, MAP_MARGIN_X/Y, MAP_STATIONS_MAX, SYMBOL_SIZE, mapStationsCount
@@ -672,30 +673,36 @@ namespace MapRender {
         int sdCount = TraceSD::readViewport(minLat, maxLat, minLon, maxLon, sdBuf, 512, sdIndices);
         
         // Break the polyline when consecutive points are separated by a long
-        // time gap (off-map period with no trace recording): prevents a
-        // straight line artifact across the map between pre-exit and post-return
-        // trace segments. 2 minutes is well above normal GPS cadence.
+        // time gap AND a real distance (GPS lost while moving): prevents a
+        // straight line across the map. A stop in place (same time gap, GPS
+        // drift of a few metres) keeps the line continuous.
         static constexpr uint32_t TRACE_TIME_BREAK_MS = 2 * 60 * 1000;
+        static constexpr float TRACE_DIST_BREAK_M = 50.0f;
         uint32_t lastPointTimeMs = 0;
+        float lastPointLat = 0.0f, lastPointLon = 0.0f;
 
         for (int i = 0; i < sdCount; ++i) {
-            // Break on topological skip (viewport-filtered gap) OR temporal gap
+            // Break on topological skip (viewport-filtered gap) OR time + distance gap
             bool topoBreak = (i > 0 && sdIndices[i] != sdIndices[i - 1] + 1);
             bool timeBreak = (i > 0 &&
-                              sdBuf[i].time_ms - sdBuf[i - 1].time_ms > TRACE_TIME_BREAK_MS);
+                              sdBuf[i].time_ms - sdBuf[i - 1].time_ms > TRACE_TIME_BREAK_MS &&
+                              calcDist(sdBuf[i - 1].lat, sdBuf[i - 1].lon,
+                                       sdBuf[i].lat, sdBuf[i].lon) > TRACE_DIST_BREAK_M);
             if (topoBreak || timeBreak) {
                 drawCurrentSegment();
             }
             addPixelPoint(sdBuf[i].lat, sdBuf[i].lon);
             lastPointTimeMs = sdBuf[i].time_ms;
+            lastPointLat = sdBuf[i].lat;
+            lastPointLon = sdBuf[i].lon;
         }
 
         // 2. Current position (tip of the trace)
         double uiLat, uiLon;
         if (gpsFilter.getUiPosition(&uiLat, &uiLon) && validPts < TRACE_RENDER_MAX) {
-            // Break if current position is temporally far from last SD point
-            // (e.g., map just reopened after a long off-map period).
-            if (sdCount > 0 && millis() - lastPointTimeMs > TRACE_TIME_BREAK_MS) {
+            // Break if current position is far from the last SD point in time AND distance.
+            if (sdCount > 0 && millis() - lastPointTimeMs > TRACE_TIME_BREAK_MS &&
+                calcDist(lastPointLat, lastPointLon, (float)uiLat, (float)uiLon) > TRACE_DIST_BREAK_M) {
                 drawCurrentSegment();
             }
             int cx, cy;

@@ -192,17 +192,8 @@ static void map_refresh_timer_cb(lv_timer_t* timer) {
         sourcesChanged = false;
         if (sdChanged) {
             sdChanged = false;
-            if (MapEngine::spriteMutex &&
-                xSemaphoreTake(MapEngine::spriteMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
-                MapPmTiles::reset();
-                xSemaphoreGive(MapEngine::spriteMutex);
-            }
-            map_current_region = "";
-            MapTiles::discoverAndSetMapRegion();
-            MapPmTiles::open(map_current_region.c_str());
-            MapTiles::switchToRasterZoomTable();
-            ESP_LOGI(TAG, "SD card changed: map region '%s', archive %s",
-                     map_current_region.c_str(), MapPmTiles::isReady() ? "yes" : "no");
+            MapTiles::forgetRegions();   // regions scanned again at the redraw below
+            ESP_LOGI(TAG, "SD card changed: map regions scanned again");
         }
         UIMapManager::redraw_map_canvas();
     }
@@ -288,6 +279,11 @@ void redraw_map_canvas() {
     ESP_LOGD(TAG, "Render tile: %d/%d, sprite tile: %d/%d, offset: %d,%d",
                   renderTileX, renderTileY, centerTileX, centerTileY, offsetX, offsetY);
 
+    // Region of the map center (switches archive and zoom table when it changes)
+    if (MapTiles::updateRegionForCenter(map_center_lat, map_center_lon)) {
+        MapTiles::initCenterTileFromLatLon(map_center_lat, map_center_lon);   // zoom may have changed
+    }
+
     if (backViewportSprite) {   // also without SD: Wi-Fi tiles, or a plain background
         // Enqueue async raster compositing on Core 0 (latest request wins)
         MapEngine::ViewportRenderRequest req = {};
@@ -335,15 +331,11 @@ void create_map_screen() {
         gpsFilter.forcePosition(gpsFix.latitude(), gpsFix.longitude());
     }
 
-    // Discover and set the map region if it's not already defined
-    MapTiles::discoverAndSetMapRegion();
-
-    // Raster PMTiles archive of the region: its zoom range replaces the fixed
-    // raster table, and its header center is the default position.
+    // Region of the current center (first region when there is no position
+    // yet); its PMTiles archive gives the zoom range and the default position.
+    MapTiles::updateRegionForCenter(map_center_lat, map_center_lon);
+    MapTiles::switchToRasterZoomTable();
     float archiveLat, archiveLon;
-    if (MapPmTiles::open(map_current_region.c_str())) {
-        MapTiles::switchToRasterZoomTable();
-    }
     if (MapPmTiles::center(&archiveLat, &archiveLon)) {
         defaultLat = archiveLat;
         defaultLon = archiveLon;
