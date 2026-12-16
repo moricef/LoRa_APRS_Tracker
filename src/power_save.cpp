@@ -22,6 +22,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "power_save.h"
+#include "power_save_rules.h"
 #include "lora_utils.h"
 #include "wifi_utils.h"
 #include "battery_utils.h"
@@ -62,24 +63,30 @@ namespace POWER_Save {
     static uint64_t _rateWindowUs   = 0;
 
     // Renvoie BLK_COUNT quand rien ne bloque, sinon la premiere cause trouvee.
+    // Same short-circuit order as decideBlocker(): a state is read only when
+    // the previous causes did not already block.
     static Blocker currentBlocker() {
-        if (!_enabled)                                   return BLK_DISABLED;
+        BlockerInputs in;
+        in.enabled = _enabled;
+        if (!in.enabled) return decideBlocker(in);
         #ifdef USE_LVGL_UI
-        if (!screenDimmed)                               return BLK_SCREEN_ON;
+        in.screenDimmed = screenDimmed;
         #else
-        // Cartes sans UI LVGL (OLED) : l'economiseur n'y a pas ete valide sur
-        // le materiel, la boucle garde son rythme d'origine.
-        return BLK_DISABLED;
+        in.hasLvglUi = false;
         #endif
-        if (BLE_Utils::getConnectedDeviceAddress().length() > 0)
-                                                         return BLK_BLE_CLIENT;
-        if (!WiFiUserDisabled || WIFI_Utils::isConnected())
-                                                         return BLK_WIFI_ON;
-        if (bluetoothActive && !BLE_Utils::isSleeping())  return BLK_BLE_ON;
-        if (BATTERY_Utils::isExternallyPowered())         return BLK_EXTERNAL_POWER;
-        // Traiter rapidement DIO, les echeances PTT et la seconde trame.
-        if (LoRa_Utils::txPending())                     return BLK_TX;
-        return BLK_COUNT;
+        if (!in.hasLvglUi || !in.screenDimmed) return decideBlocker(in);
+        in.bleClientConnected = BLE_Utils::getConnectedDeviceAddress().length() > 0;
+        if (in.bleClientConnected) return decideBlocker(in);
+        in.wifiUserDisabled = WiFiUserDisabled;
+        in.wifiConnected    = WIFI_Utils::isConnected();
+        if (!in.wifiUserDisabled || in.wifiConnected) return decideBlocker(in);
+        in.bluetoothActive = bluetoothActive;
+        in.bleSleeping     = bluetoothActive && BLE_Utils::isSleeping();
+        if (in.bluetoothActive && !in.bleSleeping) return decideBlocker(in);
+        in.externallyPowered = BATTERY_Utils::isExternallyPowered();
+        if (in.externallyPowered) return decideBlocker(in);
+        in.txPending = LoRa_Utils::txPending();
+        return decideBlocker(in);
     }
 
     void setEnabled(bool on) {

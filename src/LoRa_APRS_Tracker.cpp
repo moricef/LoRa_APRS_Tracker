@@ -66,6 +66,8 @@ static const char *TAG = "Main";
 #include "lora_utils.h"
 #include "wifi_utils.h"
 #include "storage_utils.h"
+#include "rx_frame_utils.h"
+#include "digi_utils.h"
 #include "msg_utils.h"
 #include "gps_utils.h"
 #include "aprs_is_utils.h"
@@ -134,7 +136,6 @@ double      lastTxLng               = 0.0;
 double      lastTxDistance          = 0.0;
 
 bool        flashlight              = false;
-bool        digipeaterActive        = false;
 bool        sosActive               = false;
 
 bool        smartBeaconActive       = true;
@@ -383,54 +384,22 @@ void loop() {
     // Log raw frame and update stats (if packet received)
     if (!packet.text.isEmpty()) {
         String rawFrame = packet.text.substring(3);
-        
+
         // --- 1. Extract path and detect Direct/Digi ---
-        int pathStart = rawFrame.indexOf('>');
-        int pathEnd = rawFrame.indexOf(':');
-        bool isDirect = true; // Direct by default
-        String rfTransmitter;
-
-        if (pathStart != -1 && pathEnd != -1) {
-            String path = rawFrame.substring(pathStart + 1, pathEnd);
-            if (path.indexOf('*') != -1) {
-                isDirect = false; // Asterisk found = Relayed
-
-                // The last path component marked as repeated is the station
-                // whose RF transmission was received directly.
-                int segmentStart = 0;
-                while (segmentStart < (int)path.length()) {
-                    int segmentEnd = path.indexOf(',', segmentStart);
-                    if (segmentEnd == -1) segmentEnd = path.length();
-                    String segment = path.substring(segmentStart, segmentEnd);
-                    if (segment.endsWith("*")) {
-                        segment.remove(segment.length() - 1);
-                        // WIDEn-N and TRACEn-N are routing aliases, not station
-                        // callsigns. Keep the last explicit repeated callsign.
-                        if (!segment.startsWith("WIDE") &&
-                            !segment.startsWith("TRACE")) {
-                            rfTransmitter = segment;
-                        }
-                    }
-                    segmentStart = segmentEnd + 1;
-                }
-            }
-            // Update digi stats (original code)
-            STORAGE_Utils::updateDigiStats(path);
+        const RxFrameUtils::ParsedRxFrame rx = RxFrameUtils::parse(rawFrame);
+        if (rx.hasPath) {
+            STORAGE_Utils::updateDigiStats(rx.path);
         }
 
         // --- 2. Frame recording ---
-        STORAGE_Utils::logRawFrame(rawFrame, packet.rssi, packet.snr, isDirect);
+        STORAGE_Utils::logRawFrame(rawFrame, packet.rssi, packet.snr, rx.isDirect);
         STORAGE_Utils::updateRxStats(packet.rssi, packet.snr);
 
         // --- 3. Per-station stats (Sender) ---
-        String sender;
-        if (pathStart > 0) {
-            sender = rawFrame.substring(0, pathStart);
-            if (rfTransmitter.isEmpty()) {
-                rfTransmitter = isDirect ? sender : "?";
-            }
+        const String sender = rx.sender;
+        if (rx.hasSender) {
             STORAGE_Utils::updateStationStats(sender, packet.rssi, packet.snr,
-                                              isDirect, rfTransmitter);
+                                              rx.isDirect, rx.rfTransmitter);
         }
 
         #ifdef USE_LVGL_UI
@@ -443,9 +412,7 @@ void loop() {
         // Also refuse when the alias already appears in used form (ALIAS*): the
         // library's replace is global, so a path carrying both the used and the
         // free form would be rewritten twice, emitting an invalid "CALL**" path.
-        int digiColon = packet.text.indexOf(':');
-        String digiHeader = (digiColon > 0) ? packet.text.substring(0, digiColon) : packet.text;
-        bool aliasAlreadyUsed = (digiHeader.indexOf(Config.lora.digipeatAlias + "*") != -1);
+        const bool aliasAlreadyUsed = DigiUtils::aliasAlreadyUsed(packet.text, Config.lora.digipeatAlias);
         if (Config.lora.repeaterMode && sender != currentBeacon->callsign && !aliasAlreadyUsed) {
             String digipeatedPacket = APRSPacketLib::generateDigipeatedPacket(packet.text, currentBeacon->callsign, Config.lora.digipeatAlias);
             if (digipeatedPacket != "X") {

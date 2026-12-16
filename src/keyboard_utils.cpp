@@ -65,7 +65,6 @@ extern String           messageCallsign;
 extern String           messageText;
 extern bool             sendStandingUpdate;
 extern bool             flashlight;
-extern bool             digipeaterActive;
 extern bool             sosActive;
 extern uint8_t          winlinkStatus;
 extern String           winlinkMailNumber;
@@ -176,6 +175,7 @@ namespace KEYBOARD_Utils {
         
         else if (menuDisplay >= 60 && menuDisplay <= 64) {
             menuDisplay--;
+            if (menuDisplay == 61) menuDisplay = 60;    // 61 was the removed Digipeater entry
             if (menuDisplay < 60) menuDisplay = 64;
         }
         
@@ -293,6 +293,7 @@ namespace KEYBOARD_Utils {
 
         else if (menuDisplay >= 60 && menuDisplay <= 64) {
             menuDisplay++;
+            if (menuDisplay == 61) menuDisplay = 62;    // 61 was the removed Digipeater entry
             if (menuDisplay > 64) menuDisplay = 60;
         }
 
@@ -590,10 +591,6 @@ namespace KEYBOARD_Utils {
 
         else if (menuDisplay == 60) {
             if (Config.email != "") MSG_Utils::addToOutputBuffer(0, "9M2PJU-4", "posmsg " + String(Config.email));
-        } else if (menuDisplay == 61) {
-            digipeaterActive = !digipeaterActive;
-            displayShow("  EXTRAS", "", "     Digipeater", digipeaterActive ? "   Status --> ON" : "   Status --> OFF", "", "", 2000);
-            ESP_LOGW(TAG, "%s", digipeaterActive ? "Digipeater ON" : "Digipeater OFF");
         } else if (menuDisplay == 62) {
             sosActive = !sosActive;
             displayShow("  EXTRAS", "", "       S.O.S.", sosActive ? "   Status --> ON" : "   Status --> OFF", "", "", 2000);

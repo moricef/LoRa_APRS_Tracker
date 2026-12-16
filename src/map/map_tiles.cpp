@@ -696,7 +696,13 @@ namespace MapTiles {
             if (entry->d_type != DT_DIR || entry->d_name[0] == '.' ||
                 strcmp(entry->d_name, MAP_ONLINE_DIR) == 0) continue;   // downloaded tiles, not a region
             RegionInfo& r = regions_[regionCount_];
-            snprintf(r.name, sizeof(r.name), "%s", entry->d_name);
+            const size_t nameLen = strlen(entry->d_name);
+            if (nameLen >= sizeof(r.name)) {
+                ESP_LOGW(TAG, "Region '%s' ignored: folder name exceeds %u bytes",
+                         entry->d_name, (unsigned)(sizeof(r.name) - 1));
+                continue;
+            }
+            memcpy(r.name, entry->d_name, nameLen + 1);
             // Area = archive bounds; the folder extent only for a region without archive
             r.hasArchive = archiveBounds(r.name, r);
             if (!r.hasArchive && !folderBounds(r.name, r)) {

@@ -42,9 +42,27 @@ public:
         auto pos = s.find(value);
         return pos == std::string::npos ? -1 : static_cast<int>(pos);
     }
-    String substring(int from, int to) const { return s.substr(from, to - from); }
-    String substring(int from) const { return s.substr(from); }
-    void remove(int from) { s.erase(from); }
+    // Same rules as the Arduino core: bounds swapped when reversed, clamped
+    // to the length, empty result when the start is past the end.
+    // Indices are unsigned in the core: a negative value becomes a huge one.
+    String substring(unsigned int from, unsigned int to) const {
+        if (from > to) { unsigned int t = from; from = to; to = t; }
+        const unsigned int len = static_cast<unsigned int>(s.size());
+        if (from >= len) return String();
+        if (to > len) to = len;
+        return s.substr(from, to - from);
+    }
+    String substring(unsigned int from) const {
+        return substring(from, static_cast<unsigned int>(s.size()));
+    }
+    void remove(int from) { if (from >= 0 && from < length()) s.erase(from); }
+    bool startsWith(const String& prefix) const {
+        return prefix.s.size() <= s.size() && s.compare(0, prefix.s.size(), prefix.s) == 0;
+    }
+    bool endsWith(const String& suffix) const {
+        return suffix.s.size() <= s.size() &&
+               s.compare(s.size() - suffix.s.size(), suffix.s.size(), suffix.s) == 0;
+    }
     void setCharAt(int index, char value) { s[index] = value; }
     long toInt() const { return std::strtol(s.c_str(), nullptr, 10); }
     String& operator+=(char value) { s += value; return *this; }
@@ -54,6 +72,7 @@ public:
     friend String operator+(String lhs, char rhs) { lhs += rhs; return lhs; }
     friend String operator+(char lhs, const String& rhs) { String result; result += lhs; result += rhs; return result; }
     bool operator==(const String& rhs) const { return s == rhs.s; }
+    bool operator!=(const String& rhs) const { return s != rhs.s; }
 };
 
 #endif

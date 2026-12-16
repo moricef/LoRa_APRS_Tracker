@@ -35,7 +35,6 @@
 #include "native_aprs.h"
 #include "lacf_tracker.h"
 
-extern bool digipeaterActive;
 #include "display.h"
 #include "station_utils.h"
 #include "storage_utils.h"
@@ -529,7 +528,7 @@ namespace LoRa_Utils {
             if (beacon && currentLoRaType && (!announced || millis() - lastAnnouncement >= 3600000UL)) {
                 const auto& profile = *currentLoRaType;
                 uint8_t cap[4];
-                const int role = (Config.lora.repeaterMode || digipeaterActive) ? 2 : 1;
+                const int role = Config.lora.repeaterMode ? 2 : 1;
                 if (LACF::capability(role, profile.spreadingFactor, profile.signalBandwidth,
                                      profile.codingRate4, profile.power, profile.frequency, cap)) {
                     sendingCapability = TrackerLacf::originate(newPacket.c_str(), native, cap);

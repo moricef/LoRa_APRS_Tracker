@@ -101,8 +101,6 @@ extern uint32_t             menuTime;
 extern bool                 messageLed;
 extern uint32_t             messageLedTime;
 
-extern bool                 digipeaterActive;
-
 extern int                  ackRequestNumber;
 
 extern uint32_t             lastTxTime;
@@ -1455,23 +1453,7 @@ namespace MSG_Utils {
 
                 if (check15SegBuffer(lastReceivedPacket.sender, lastReceivedPacket.payload)) {
 
-                    // Refuse when the alias already appears in used form (ALIAS*): the
-                    // library's replace is global, so a path carrying both the used and
-                    // the free form would be rewritten twice, emitting "CALL**".
-                    int digiColon = packet.text.indexOf(':');
-                    String digiHeader = (digiColon > 0) ? packet.text.substring(0, digiColon) : packet.text;
-                    bool aliasAlreadyUsed = (digiHeader.indexOf(Config.lora.digipeatAlias + "*") != -1);
-
-                    // In test mode the main loop already handled the same packet.
-                    const bool handled = Config.lora.txFormat == TrackerLacf::FORMAT && Config.lora.repeaterMode;
-                    if (digipeaterActive && !handled && lastReceivedPacket.addressee != currentBeacon->callsign && !aliasAlreadyUsed) {
-                        String digipeatedPacket = APRSPacketLib::generateDigipeatedPacket(packet.text, currentBeacon->callsign, Config.lora.digipeatAlias);
-                        if (digipeatedPacket == "X") {
-                            ESP_LOGW(TAG, "Packet won't be Repeated (Missing WIDEn-N)");
-                        } else {
-                            LoRa_Utils::repeatPacket(digipeatedPacket, packet, currentBeacon->callsign, 500);
-                        }
-                    }
+                    // Repeating is done only by the repeater mode, in the main loop.
                     lastHeardTracker = lastReceivedPacket.sender;
 
                     if (lastReceivedPacket.type == 1 && lastReceivedPacket.addressee == currentBeacon->callsign) {
@@ -1613,7 +1595,7 @@ namespace MSG_Utils {
                             STATION_Utils::addMapStation(lastReceivedPacket.sender, lastReceivedPacket.latitude, lastReceivedPacket.longitude,
                                                          fullSymbol, lastReceivedPacket.overlay, lastReceivedPacket.rssi);
                         }
-                        if (Config.notification.buzzerActive && Config.notification.stationBeep && !digipeaterActive) {
+                        if (Config.notification.buzzerActive && Config.notification.stationBeep) {
                             NOTIFICATION_Utils::stationHeardBeep();
                         }
                     }
