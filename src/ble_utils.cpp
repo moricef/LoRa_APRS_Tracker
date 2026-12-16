@@ -582,7 +582,7 @@ namespace BLE_Utils {
     void sendToLoRa() {
         processRxWrites();
         String frame;
-        if (!dequeueTnc2Line(frame)) return;
+        if (!LoRa_Utils::txAvailable() || !dequeueTnc2Line(frame)) return;
         ESP_LOGD(TAG, "%s Tx %s", bleUseKISS ? "KISS" : "TNC2", frame.c_str());
         #ifdef USE_LVGL_UI
             LVGL_UI::showTxPacket(frame.c_str());

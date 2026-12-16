@@ -55,6 +55,8 @@ namespace POWER_Utils {
 
     void lowerCpuFrequency();
     void shutdown();
+    void requestRestart();
+    bool serviceShutdown();
 
 }
 

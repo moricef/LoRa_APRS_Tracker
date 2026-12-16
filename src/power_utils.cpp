@@ -18,6 +18,7 @@
 
 #include <esp_log.h>
 #include <esp_task_wdt.h>
+#include <atomic>
 #include <SPI.h>
 #include "notification_utils.h"
 #include "configuration.h"
@@ -50,7 +51,6 @@
 #endif
 
 extern  Configuration                   Config;
-extern  bool                            transmitFlag;
 extern  bool                            gpsIsActive;
 
 static const char *TAG = "Power";
@@ -449,18 +449,35 @@ namespace POWER_Utils {
         }
     }
 
-    void shutdown() {
+    static std::atomic<bool> restartRequested{false};  // Also posted by AsyncWebServer
+    static bool shutdownRequested = false;
+
+    void requestRestart() { restartRequested = true; }
+    void shutdown() { shutdownRequested = true; }
+
+    bool serviceShutdown() {
+        if (!shutdownRequested && !restartRequested) return false;
+        if (LoRa_Utils::txPending()) return true;
+        if (!shutdownRequested) {
+            ESP.restart();
+            return true;
+        }
+        // Keep the original three seconds after the last packet, with the
+        // watchdog, UI and GPS still running during this grace period.
+        static const uint32_t drainedAt = millis();
+        if (millis() - drainedAt < 3000) return true;
+
         // Disable watchdog before shutdown
         esp_task_wdt_delete(NULL);
         ESP_LOGI(TAG, "Watchdog disabled for shutdown");
 
-        delay(3000);
         ESP_LOGW(TAG, "SHUTDOWN !!!");
         #if defined(HAS_AXP192) || defined(HAS_AXP2101)
             if (Config.notification.shutDownBeep) NOTIFICATION_Utils::shutDownBeep();
             displayToggle(false);
             PMU.shutdown();
         #else
+            LoRa_Utils::sleepRadio();
             if (Config.bluetooth.active && Config.bluetooth.useBLE) {
                 BLE_Utils::stop();
             } /*else {
@@ -479,13 +496,12 @@ namespace POWER_Utils {
                 digitalWrite(BOARD_POWERON, LOW);
             #endif
 
-            LoRa_Utils::sleepRadio();
-
             long DEEP_SLEEP_TIME_SEC = 1296000; // 15 days
             esp_sleep_enable_timer_wakeup(1000000ULL * DEEP_SLEEP_TIME_SEC);
             delay(500);
             esp_deep_sleep_start();
         #endif
+        return true;
     }
 
 }

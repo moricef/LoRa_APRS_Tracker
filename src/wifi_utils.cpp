@@ -26,6 +26,7 @@
 #include <lwip/sockets.h>
 #include "configuration.h"
 #include "wifi_utils.h"
+#include "power_utils.h"
 #include "web_utils.h"
 #include "aprs_is_utils.h"
 #include "display.h"
@@ -534,6 +535,7 @@ namespace WIFI_Utils {
         WEB_Utils::setup();
 
         while (true) {
+            POWER_Utils::serviceShutdown();
             if (getAPStationCount() > 0) {
                 noClientsTime = 0;
             } else {

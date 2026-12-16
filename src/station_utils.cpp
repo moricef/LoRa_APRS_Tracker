@@ -449,8 +449,22 @@ namespace STATION_Utils {
         }
     }
 
+    static bool queuedBeacon = false;
+
+    bool beaconPending() { return queuedBeacon; }
+
+    static void beaconFinished() {
+        lastTxTime = millis();
+        queuedBeacon = false;
+    }
+
     void sendBeacon() {
-        if (sendStartTelemetry && ((Config.battery.sendVoltage && Config.battery.voltageAsTelemetry) || (Config.telemetry.sendTelemetry && wxModuleFound)) && lastTxTime > 0) TELEMETRY_Utils::sendEquationsUnitsParameters();
+        const bool startTelemetry = sendStartTelemetry && lastTxTime > 0 &&
+            ((Config.battery.sendVoltage && Config.battery.voltageAsTelemetry) ||
+             (Config.telemetry.sendTelemetry && wxModuleFound));
+        // Reserve room for the entire sequence before consuming the GPS update.
+        if (queuedBeacon || LoRa_Utils::txAvailable() < (startTelemetry ? 4u : 1u)) return;
+        if (startTelemetry) TELEMETRY_Utils::sendEquationsUnitsParameters();
 
         String path = Config.path;
         if (gpsFix.speed_kph() > 200 || gpsFix.alt.whole > 9000) path = ""; // avoid plane speed and altitude
@@ -533,7 +547,7 @@ namespace STATION_Utils {
         #else
             displayShow("<<< TX >>>", "", packet, 100);
         #endif
-        LoRa_Utils::sendNewPacket(packet, true);
+        queuedBeacon = LoRa_Utils::sendNewPacket(packet, true, beaconFinished);
 
         // Upload to APRS-IS if connected
         if (APRS_IS_Utils::isConnected()) {

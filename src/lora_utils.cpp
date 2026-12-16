@@ -18,6 +18,10 @@
 
 #include <esp_log.h>
 #include <RadioLib.h>
+#include <atomic>
+#include "lora_tx_queue.h"
+#include "sd_logger.h"
+#include "shared_spi_guard.h"
 #include <SPI.h>
 #if defined(CROWPANEL_ADVANCE_35)
 #include "esp32-hal-matrix.h"   // pinMatrixOutAttach/InAttach for GPIO matrix remapping
@@ -70,8 +74,7 @@ static inline void loraSpiEnd() {
     #endif
 }
 
-bool operationDone   = true;
-bool transmitFlag    = true;
+static std::atomic<bool> operationDone{false};
 bool loraInitOk      = false;  // Set true only after successful radio.begin()
 
 // Flags for configuration changes to apply outside ISR
@@ -108,6 +111,24 @@ int pendingDataRate = -1;
 
 namespace LoRa_Utils {
 
+    static LoRaTx::Queue tx;
+    static uint32_t lastAnnouncement = 0;
+    static bool announced = false;
+    static bool reapplyProfile = false;
+
+    bool txPending() { return tx.pending(); }
+    size_t txAvailable() { return tx.available(); }
+
+    // Caller owns SPI and has selected the LoRa pins.
+    static int startRx() {
+        operationDone = false;
+        #ifdef HAS_SX1262
+        return radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_NONE);
+        #else
+        return radio.startReceive();
+        #endif
+    }
+
     void setFlag(void) {
         operationDone = true;
     }
@@ -125,8 +146,12 @@ namespace LoRa_Utils {
     }
 
     void processPendingChanges() {
-        if (!loraInitOk) return;
+        if (!loraInitOk || txPending() || operationDone) return;
         // Call from main loop, not from ISR
+        if (reapplyProfile) {
+            reapplyProfile = false;
+            applyLoraConfig();
+        }
         if (pendingFrequencyChange) {
             pendingFrequencyChange = false;
             if (pendingLoraIndex >= 0 && pendingLoraIndex < loraIndexSize) {
@@ -213,6 +238,10 @@ namespace LoRa_Utils {
     }
 
     void setDataRate(int dataRate) {
+        if (txPending()) {
+            requestDataRateChange(dataRate);
+            return;
+        }
         DataRateConfig config = getDataRateConfig(dataRate);
 
         // Update configuration
@@ -230,6 +259,7 @@ namespace LoRa_Utils {
         radio.setCodingRate(config.codingRate4);
         float signalBandwidth = config.signalBandwidth / 1000;
         radio.setBandwidth(signalBandwidth);
+        startRx();
         loraSpiEnd();
         if (spiMutex) xSemaphoreGiveRecursive(spiMutex);
 
@@ -239,6 +269,10 @@ namespace LoRa_Utils {
     }
 
     void applyLoraConfig() {
+        if (txPending()) {
+            reapplyProfile = true;
+            return;
+        }
         // Apply current loraIndex configuration to radio
         // Safety check: ensure loraIndex is valid
         if (loraIndex < 0 || loraIndex >= loraIndexSize) {
@@ -282,6 +316,7 @@ namespace LoRa_Utils {
         #if defined(HAS_SX1278) || defined(HAS_SX1276) || defined(HAS_1W_LORA)
             radio.setOutputPower(currentLoRaType->power);
         #endif
+        startRx();
         loraSpiEnd();
         if (spiMutex) xSemaphoreGiveRecursive(spiMutex);
 
@@ -298,6 +333,10 @@ namespace LoRa_Utils {
     }
 
     void changeFreq() {
+        if (txPending()) {
+            requestFrequencyChange(loraIndex + 1 >= loraIndexSize ? 0 : loraIndex + 1);
+            return;
+        }
         // Cycle to next frequency
         if(loraIndex >= (loraIndexSize - 1)) {
             loraIndex = 0;
@@ -406,17 +445,11 @@ namespace LoRa_Utils {
         if (state == RADIOLIB_ERR_NONE) {
             loraInitOk = true;
 
-            #ifdef HAS_SX1262
-            radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_NONE);
-            #else
-            radio.startReceive();
-            #endif
+            startRx();
 
             #if defined(LIGHTTRACKER_PLUS_1_0) || defined(CROWPANEL_ADVANCE_35)
             loraSpiEnd();  // Restore SD GPIO mapping — LoRa setup done
             #endif
-            operationDone = false;  // No pending operation yet — avoid spurious readData()
-            transmitFlag = false;   // We're in RX mode, not post-TX
             ESP_LOGI(TAG, "LoRa init done!");
         } else {
             ESP_LOGE(TAG, "LoRa config failed! State: %d", state);
@@ -475,17 +508,20 @@ namespace LoRa_Utils {
         return frame;
     }
 
-    static void sendPacket(const String& newPacket, bool beacon,
-                           const ReceivedLoRaPacket* received, const String& call) {
-        if (!loraInitOk) return;
-        static uint32_t lastAnnouncement = 0;
-        static bool announced = false;
+    static bool sendPacket(const String& newPacket, bool beacon,
+                           const ReceivedLoRaPacket* received, const String& call,
+                           uint32_t delayMs, uint32_t gapMs, void (*onFinished)()) {
+        if (!loraInitOk) return false;
+        if (!tx.available()) {
+            ESP_LOGW(TAG, "TX queue full, dropping packet");
+            return false;
+        }
         bool sendingCapability = false;
         int format = Config.lora.txFormat;
         std::vector<uint8_t> native;
         if (received && format == TrackerLacf::FORMAT) {
             if (received->frameType == 3) {
-                if (!TrackerLacf::repeat(received->lacfFrame, newPacket.c_str(), call.c_str(), native)) return;
+                if (!TrackerLacf::repeat(received->lacfFrame, newPacket.c_str(), call.c_str(), native)) return false;
             } else {
                 format = received->frameType == 2 ? 1 : 0;
             }
@@ -499,93 +535,184 @@ namespace LoRa_Utils {
                     sendingCapability = TrackerLacf::originate(newPacket.c_str(), native, cap);
                 }
             }
-            if (!sendingCapability && !TrackerLacf::originate(newPacket.c_str(), native)) return;
+            if (!sendingCapability && !TrackerLacf::originate(newPacket.c_str(), native)) return false;
         }
         if (format == 1 || format == 2) {
             native = nativeFrame(newPacket);
             if (native.empty()) {
-                if (received && Config.lora.txFormat == TrackerLacf::FORMAT) return;
+                if (received && Config.lora.txFormat == TrackerLacf::FORMAT) return false;
                 ESP_LOGW(TAG, "Native: sent as text, packet cannot be encoded");
             }
         }
-        if (received && Config.lora.txFormat == TrackerLacf::FORMAT &&
-            format == 0 && newPacket.length() > 252) return;
-        ESP_LOGI(TAG, "Tx ---> %s", newPacket.c_str());
-        /*logger.log(logging::LoggerLevel::LOGGER_LEVEL_WARN, "LoRa","Send data: %s", newPacket.c_str());
-        ESP_LOGE(TAG,"Send data: %s", newPacket.c_str());
-        ESP_LOGD(TAG,"Send data: %s", newPacket.c_str());*/
-
-        if (Config.ptt.active && Config.ptt.io_pin >= 0 && Config.ptt.io_pin <= 48) {
-            digitalWrite(Config.ptt.io_pin, Config.ptt.reverse ? LOW : HIGH);
-            delay(Config.ptt.preDelay);
-        }
-        if (Config.notification.ledTx && Config.notification.ledTxPin >= 0 && Config.notification.ledTxPin <= 48) {
-            digitalWrite(Config.notification.ledTxPin, HIGH);
-        }
-        if (Config.notification.buzzerActive && Config.notification.txBeep) NOTIFICATION_Utils::beaconTxBeep();
-
-        // Acquire SPI mutex — SD card shares the same SPI bus
-        if (spiMutex) xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY);
-        loraSpiBegin();
-
-        int state;
+        LoRaTx::Packet packet;
         if ((format == 1 || format == TrackerLacf::FORMAT) && !native.empty()) {
-            state = radio.transmit(native.data(), native.size());
+            packet.first = std::move(native);
         } else {
-            state = radio.transmit("\x3c\xff\x01" + newPacket);
-            if (state == RADIOLIB_ERR_NONE && format == 2 && !native.empty()) {
-                state = radio.transmit(native.data(), native.size());
+            if (newPacket.length() > 252) {
+                ESP_LOGW(TAG, "TX text frame too long");
+                return false;
             }
+            const auto* bytes = reinterpret_cast<const uint8_t*>(newPacket.c_str());
+            packet.first = {0x3c, 0xff, 0x01};
+            packet.first.insert(packet.first.end(), bytes, bytes + newPacket.length());
+            if (format == 2) packet.second = std::move(native);
         }
-        if (!native.empty()) {
-            ESP_LOGI(TAG, "%s Tx %u bytes (text frame %u bytes)",
-                     format == TrackerLacf::FORMAT ? "LACF" : "Native",
-                     (unsigned)native.size(), (unsigned)(newPacket.length() + 3));
-        }
-        transmitFlag = true;
-        loraSpiEnd();
-        if (spiMutex) xSemaphoreGiveRecursive(spiMutex);
-        if (state == RADIOLIB_ERR_NONE) {
-            if (sendingCapability) {
-                announced = true;
-                lastAnnouncement = millis();
-            }
-            STORAGE_Utils::updateTxStats();
-        } else {
-            ESP_LOGE(TAG, "Tx failed, code %d", state);
-        }
-
-        if (Config.notification.ledTx && Config.notification.ledTxPin >= 0 && Config.notification.ledTxPin <= 48) {
-            digitalWrite(Config.notification.ledTxPin, LOW);
-        }
-        if (Config.ptt.active && Config.ptt.io_pin >= 0 && Config.ptt.io_pin <= 48) {
-            delay(Config.ptt.postDelay);
-            digitalWrite(Config.ptt.io_pin, Config.ptt.reverse ? HIGH : LOW);
-        }
+        packet.readyAt = millis() + delayMs;
+        packet.gapMs = gapMs;
+        packet.capability = sendingCapability;
+        packet.onFinished = onFinished;
+        ESP_LOGI(TAG, "TX queued ---> %s", newPacket.c_str());
+        return tx.push(std::move(packet));
     }
 
-    void sendNewPacket(const String& newPacket, bool beacon) {
-        sendPacket(newPacket, beacon, nullptr, "");
+    bool sendNewPacket(const String& newPacket, bool beacon, void (*onFinished)(), uint32_t gapMs) {
+        return sendPacket(newPacket, beacon, nullptr, "", 0, gapMs, onFinished);
     }
 
-    void repeatPacket(const String& newPacket, const ReceivedLoRaPacket& received, const String& call) {
-        sendPacket(newPacket, false, &received, call);
+    void repeatPacket(const String& newPacket, const ReceivedLoRaPacket& received,
+                      const String& call, uint32_t delayMs) {
+        // Encode now: the RX packet and its binary LACF tuples belong to this loop iteration.
+        sendPacket(newPacket, false, &received, call, delayMs, 0, nullptr);
+    }
+
+    // Try again next loop if the SD card owns the bus. Restore CrowPanel pins
+    // on every exit, including a failed start or an unrelated interrupt.
+    struct RadioSpi : SharedSpiGuard {
+        RadioSpi() : SharedSpiGuard(0) { if (acquired()) loraSpiBegin(); }
+        ~RadioSpi() { if (acquired()) loraSpiEnd(); }
+    };
+
+    struct TxDriver {
+        using Result = LoRaTx::Result;
+        PTT ptt{};
+        int led = -1;
+        int state = RADIOLIB_ERR_NONE;
+        bool missedIrq = false;
+        std::atomic<bool> sounding{false};
+        uint32_t soundStarted = 0;
+
+        uint32_t now() const { return millis(); }
+
+        bool prepare(uint32_t& pre) {
+            // Let receivePacket consume a pending RX before taking over DIO.
+            {
+                RadioSpi bus;
+                if (!bus.acquired() || operationDone) return false;
+                state = radio.standby();
+                if (operationDone) return false;
+            }
+            ptt = Config.ptt;
+            ptt.active = ptt.active && ptt.io_pin >= 0 && ptt.io_pin <= 48;
+            if (ptt.active) {
+                digitalWrite(ptt.io_pin, ptt.reverse ? LOW : HIGH);
+                if (ptt.preDelay > 0) pre = ptt.preDelay;
+            }
+            return true;
+        }
+
+        void indicate() {
+            led = Config.notification.ledTx ? Config.notification.ledTxPin : -1;
+            if (led >= 0 && led <= 48) digitalWrite(led, HIGH);
+            // The existing sound routine waits on I2S or LEDC. Keep its position
+            // before the first frame without making loop() wait for the tones.
+            if (Config.notification.buzzerActive && Config.notification.txBeep && !sounding) {
+                soundStarted = now();
+                sounding = true;
+                if (xTaskCreate([](void* context) {
+                        NOTIFICATION_Utils::beaconTxBeep();
+                        static_cast<TxDriver*>(context)->sounding = false;
+                        vTaskDelete(nullptr);
+                    }, "TxBeep", 4096, this, 1, nullptr) != pdPASS) {
+                    sounding = false;
+                    ESP_LOGW(TAG, "TX beep skipped: no task memory");
+                }
+            }
+        }
+
+        Result start(const LoRaTx::Frame& frame, uint32_t& timeout) {
+            // A stalled audio peripheral must not hold PTT indefinitely.
+            if (sounding && now() - soundStarted < 1000) return Result::Busy;
+            RadioSpi bus;
+            if (!bus.acquired()) return Result::Busy;
+            operationDone = false;
+            if (state == RADIOLIB_ERR_NONE) {
+                // RadioLib returns microseconds. Compute a separate guard for each format.
+                const uint32_t airMs = (radio.getTimeOnAir(frame.size()) + 999) / 1000;
+                timeout = airMs + airMs / 2 + 250;
+                state = radio.startTransmit(frame.data(), frame.size());
+            }
+            if (state == RADIOLIB_ERR_NONE) return Result::Ok;
+            radio.finishTransmit();
+            return Result::Failed;
+        }
+
+        Result finish(bool expired) {
+            if (!operationDone && !expired) return Result::Busy;
+            RadioSpi bus;
+            if (!bus.acquired()) return Result::Busy;
+            const bool signalled = operationDone.exchange(false);
+            // An old RX edge must never count as a successful transmission.
+            const bool sent = radio.checkIrq(RADIOLIB_IRQ_TX_DONE) > 0;
+            if (!sent && !expired) return Result::Busy;
+            missedIrq |= !signalled;
+            state = radio.finishTransmit();
+            if (!sent) state = RADIOLIB_ERR_TX_TIMEOUT;
+            return state == RADIOLIB_ERR_NONE ? Result::Ok : Result::Failed;
+        }
+
+        uint32_t end(Result result, bool capability) {
+            if (led >= 0 && led <= 48) digitalWrite(led, LOW);
+            if (result == Result::Ok) {
+                if (capability) {
+                    announced = true;
+                    lastAnnouncement = millis();
+                }
+                STORAGE_Utils::updateTxStats();
+            } else {
+                ESP_LOGE(TAG, "TX failed, code %d", state);
+            }
+            return ptt.active && ptt.postDelay > 0 ? ptt.postDelay : 0;
+        }
+
+        void release() {
+            if (ptt.active) digitalWrite(ptt.io_pin, ptt.reverse ? HIGH : LOW);
+        }
+
+        bool restore() {
+            int rx;
+            {
+                RadioSpi bus;
+                if (!bus.acquired()) return false;
+                rx = startRx();
+            }
+            if (rx != RADIOLIB_ERR_NONE) ESP_LOGE(TAG, "RX restart failed, code %d", rx);
+            if (missedIrq) ESP_LOGW(TAG, "TX guard expired without DIO interrupt");
+            if (missedIrq || state != RADIOLIB_ERR_NONE || rx != RADIOLIB_ERR_NONE) {
+                SD_Logger::logf(SD_Logger::WARN, TAG, "TX code=%d missing IRQ=%d RX code=%d",
+                                state, missedIrq, rx);
+            }
+            missedIrq = false;
+            return true;
+        }
+    };
+
+    void serviceTx() {
+        static TxDriver driver;
+        tx.service(driver);
     }
 
     void wakeRadio() {
+        if (!loraInitOk || txPending()) return;
         if (spiMutex) xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY);
         loraSpiBegin();
-        #ifdef HAS_SX1262
-        radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_NONE);
-        #else
-        radio.startReceive();
-        #endif
+        startRx();
         loraSpiEnd();
         if (spiMutex) xSemaphoreGiveRecursive(spiMutex);
     }
 
     ReceivedLoRaPacket receiveFromSleep() {
         ReceivedLoRaPacket receivedLoraPacket;
+        if (!loraInitOk || txPending()) return receivedLoraPacket;
         String packet = "";
         if (spiMutex) xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY);
         loraSpiBegin();
@@ -605,53 +732,40 @@ namespace LoRa_Utils {
 
     ReceivedLoRaPacket receivePacket() {
         ReceivedLoRaPacket receivedLoraPacket;
-        if (!loraInitOk) return receivedLoraPacket;
-        String packet = "";
-        if (operationDone) {
-            operationDone = false;
-            if (spiMutex) xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY);
-            loraSpiBegin();
-            if (transmitFlag) {
-                #ifdef HAS_SX1262
-                radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_NONE);
-                #else
-                radio.startReceive();
-                #endif
-                transmitFlag = false;
-            } else {
-                // Single-shot RX: after RX_DONE, radio is in STBY_RC with BUSY=0 — no wait needed.
-                // Safety wait in case of unexpected BUSY (e.g., startup race): 500ms max.
-                uint32_t busyWaitStart = millis();
-                while (digitalRead(RADIO_BUSY_PIN) && (millis() - busyWaitStart < 500)) {
-                    yield();
-                }
-                int state = readPayload(packet, receivedLoraPacket);
-                #ifdef HAS_SX1262
-                radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_NONE);  // re-arm single-shot RX
-                #else
-                radio.startReceive();  // re-arm single-shot RX
-                #endif
-                ESP_LOGD(TAG, "readData state=%d", state);
-                if (state == RADIOLIB_ERR_NONE) {
-                    if(!packet.isEmpty()) {
-                        ESP_LOGI(TAG, "Rx ---> %s", packet.substring(3).c_str());
-                        receivedLoraPacket.text       = packet;
-                        receivedLoraPacket.rssi       = radio.getRSSI();
-                        receivedLoraPacket.snr        = radio.getSNR();
-                        receivedLoraPacket.freqError  = radio.getFrequencyError();
-                    }
-                } else {
-                    ESP_LOGE(TAG, "Rx failed, code %d", state);  // 7 = CRC mismatch
-                }
-            }
-            loraSpiEnd();
-            if (spiMutex) xSemaphoreGiveRecursive(spiMutex);
+        if (!loraInitOk || tx.ownsRadio() || !operationDone) return receivedLoraPacket;
+        #if defined(HAS_SX1262) || defined(HAS_SX1268) || defined(HAS_LLCC68)
+        // Keep the 500 ms startup BUSY guard without spinning or holding SPI.
+        static bool waiting = false;
+        static uint32_t since = 0;
+        if (digitalRead(RADIO_BUSY_PIN)) {
+            if (!waiting) since = millis();
+            waiting = true;
+            if (millis() - since < 500) return receivedLoraPacket;
         }
+        waiting = false;
+        #endif
+        String packet;
+        int state;
+        {
+            RadioSpi bus;
+            if (!bus.acquired()) return receivedLoraPacket;
+            operationDone = false;
+            state = readPayload(packet, receivedLoraPacket);
+            if (state == RADIOLIB_ERR_NONE && !packet.isEmpty()) {
+                receivedLoraPacket.text = packet;
+                receivedLoraPacket.rssi = radio.getRSSI();
+                receivedLoraPacket.snr = radio.getSNR();
+                receivedLoraPacket.freqError = radio.getFrequencyError();
+            }
+            startRx();
+        }
+        if (state != RADIOLIB_ERR_NONE) ESP_LOGE(TAG, "Rx failed, code %d", state);
+        else if (!packet.isEmpty()) ESP_LOGI(TAG, "Rx ---> %s", packet.substring(3).c_str());
         return receivedLoraPacket;
     }
 
     void sleepRadio() {
-        if (!loraInitOk) return;
+        if (!loraInitOk || txPending()) return;
         if (spiMutex) xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY);
         loraSpiBegin();
         radio.sleep();

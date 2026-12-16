@@ -321,6 +321,20 @@ void setup() {
 }
 
 void loop() {
+    // Consume a pending RX before switching the radio to TX. While transmitting
+    // receivePacket leaves the shared DIO event for serviceTx.
+    ReceivedLoRaPacket packet = LoRa_Utils::receivePacket();
+    LoRa_Utils::serviceTx();
+    if (POWER_Utils::serviceShutdown()) {
+        // No new producers while draining the queue for shutdown/reboot.
+        if (gpsIsActive) GPS_Utils::getData();
+        #ifdef USE_LVGL_UI
+            LVGL_UI::loop();
+        #endif
+        esp_task_wdt_reset();
+        yield();
+        return;
+    }
     currentBeacon = &Config.beacons[myBeaconsIndex];
     if (statusUpdate) {
         if (APRSPacketLib::checkNocall(currentBeacon->callsign)) {
@@ -355,9 +369,9 @@ void loop() {
     #endif
 
     // Process pending LoRa configuration changes (from ISR)
-    LoRa_Utils::processPendingChanges();
+    if (packet.text.isEmpty()) LoRa_Utils::processPendingChanges();
 
-    {
+    if (!LoRa_Utils::txPending()) {
         static bool busyLogged = false;
         int b = digitalRead(RADIO_BUSY_PIN);
         if (b == 1 && !busyLogged) {
@@ -365,8 +379,6 @@ void loop() {
             busyLogged = true;
         }
     }
-
-    ReceivedLoRaPacket packet = LoRa_Utils::receivePacket();
 
     // Log raw frame and update stats (if packet received)
     if (!packet.text.isEmpty()) {
@@ -438,8 +450,8 @@ void loop() {
             String digipeatedPacket = APRSPacketLib::generateDigipeatedPacket(packet.text, currentBeacon->callsign, Config.lora.digipeatAlias);
             if (digipeatedPacket != "X") {
                 ESP_LOGI(TAG, "Digipeating: %s", digipeatedPacket.c_str());
-                delay(random(100, 500)); // Random delay to avoid collisions
-                LoRa_Utils::repeatPacket(digipeatedPacket, packet, currentBeacon->callsign);
+                // Keep the random collision backoff without blocking the GPS.
+                LoRa_Utils::repeatPacket(digipeatedPacket, packet, currentBeacon->callsign, random(100, 500));
             } else {
                 ESP_LOGW(TAG, "Packet won't be repeated (Missing WIDEn-N)");
             }
@@ -492,12 +504,12 @@ void loop() {
 
         if (gps_loc_update) Utils::checkStatus();
 
-        if (!sendUpdate && gps_loc_update && smartBeaconActive) {
+        if (!sendUpdate && !STATION_Utils::beaconPending() && gps_loc_update && smartBeaconActive) {
             GPS_Utils::calculateDistanceTraveled();
             if (!sendUpdate) GPS_Utils::calculateHeadingDelta(currentSpeed);
             STATION_Utils::checkStandingUpdateTime();
         }
-        SMARTBEACON_Utils::checkFixedBeaconTime();
+        if (!STATION_Utils::beaconPending()) SMARTBEACON_Utils::checkFixedBeaconTime();
 
         // Check if GPS quality meets criteria for sending a beacon
         bool gpsQualityOk = false;
@@ -540,7 +552,7 @@ void loop() {
             #endif
             refreshDisplayTime = millis();
         }
-        SLEEP_Utils::checkIfGPSShouldSleep();
+        if (!LoRa_Utils::txPending()) SLEEP_Utils::checkIfGPSShouldSleep();
     } else {
         if (millis() - lastGPSTime > txInterval) {
             SLEEP_Utils::gpsWakeUp();

@@ -60,6 +60,7 @@ namespace STATION_Utils {
     void    orderListenedStationsByDistance(const String& callsign, float distance, float course);
     
     void    checkStandingUpdateTime();
+    bool    beaconPending();
     void    sendBeacon();
     void    saveIndex(uint8_t type, uint8_t index);
     void    loadIndex(uint8_t type);

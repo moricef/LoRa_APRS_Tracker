@@ -620,7 +620,7 @@ namespace KEYBOARD_Utils {
             displayShow("", "", "  STARTING WiFi AP", 2000);
             Config.wifiAutoAP.active = true;
             Config.writeFile();
-            ESP.restart();
+            POWER_Utils::requestRestart();
         }
     }
 
@@ -702,7 +702,7 @@ namespace KEYBOARD_Utils {
             }
         } else if (menuDisplay == 260 && key == 13) {
             displayShow("", "", "    REBOOTING ...", 2000);
-            ESP.restart();
+            POWER_Utils::requestRestart();
         } else if (menuDisplay == 270 && key == 13) {
             #if defined(HAS_AXP192) || defined(HAS_AXP2101)
                 displayShow("", "", "    POWER OFF ...", 2000);
@@ -838,7 +838,7 @@ namespace KEYBOARD_Utils {
                 String packet = APRSPacketLib::generateBase91GPSBeaconPacket(currentBeacon->callsign, "APLVGL", Config.path, currentBeacon->overlay, APRSPacketLib::encodeGPSIntoBase91(gpsFix.latitude(), gpsFix.longitude(), gpsFix.heading(), gpsSpeedKnots(), currentBeacon->symbol, Config.sendAltitude, gpsAltFeet(), sendStandingUpdate));
                 packet += messageText;
                 displayShow("<<< TX >>>", "", packet,100);
-                LoRa_Utils::sendNewPacket(packet);       
+                if (!LoRa_Utils::sendNewPacket(packet)) return;
                 messageText = "";
                 menuDisplay = 63;
             } else if (key == 8) {

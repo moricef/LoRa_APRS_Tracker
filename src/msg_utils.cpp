@@ -1270,6 +1270,15 @@ namespace MSG_Utils {
         }
     }
 
+    static bool messagePending = false;
+    static bool waitingForRetryTimer = false;
+
+    static void messageFinished() {
+        lastTxTime = millis();
+        if (waitingForRetryTimer) lastRetryTime = lastTxTime;
+        messagePending = false;
+    }
+
     void sendMessage(const String& station, const String& textMessage, const String& wireSuffix) {
         // wireSuffix ("}AA" reply-ack) is on air only; the conversation keeps
         // textMessage so retries with a changed AA stay one saved message.
@@ -1283,7 +1292,9 @@ namespace MSG_Utils {
         } else {
             displayShow((station == "WLNK-1") ? "WINLINK Tx" : " MSG Tx >", "", newPacket, 100);
         }
-        LoRa_Utils::sendNewPacket(newPacket);
+        waitingForRetryTimer = !wireSuffix.isEmpty();
+        messagePending = LoRa_Utils::sendNewPacket(newPacket, false, messageFinished);
+        if (!messagePending) messageFinished();
 
         // Save outgoing message to conversation file (skip ACKs)
         if (textMessage.indexOf("ack") != 0) {
@@ -1340,6 +1351,7 @@ namespace MSG_Utils {
     }
 
     void processOutputBuffer() {
+        if (messagePending || STATION_Utils::beaconPending() || !LoRa_Utils::txAvailable()) return;
         if (!outputMessagesBuffer.empty() && (millis() - lastMsgRxTime) >= 6000 && (millis() - lastTxTime) > 3000) {
             String addressee = outputMessagesBuffer[0].substring(0, outputMessagesBuffer[0].indexOf(","));
             String message = outputMessagesBuffer[0].substring(outputMessagesBuffer[0].indexOf(",") + 1);
@@ -1349,7 +1361,7 @@ namespace MSG_Utils {
             } else {                            // message without ack Request
                 sendMessage(addressee, message);
                 outputMessagesBuffer.erase(outputMessagesBuffer.begin());
-                lastTxTime = millis();
+                return;
             }
         }
         if (outputAckRequestBuffer.empty()) {
@@ -1394,8 +1406,6 @@ namespace MSG_Utils {
                 ackNumberRequest = payload.substring(payload.indexOf("{") + 1);                
                 // Reply-ack form "{MM}AA", AA taken at each transmission.
                 sendMessage(ackCallsignRequest, payload, "}" + pendingReplyAck(ackCallsignRequest));
-                lastTxTime = millis();
-                lastRetryTime = millis();
                 outputAckRequestBuffer[0] = String(triesLeft.toInt() - 1) + "," + ackCallsignRequest + "," + payload;
             }
         }
@@ -1459,8 +1469,7 @@ namespace MSG_Utils {
                         if (digipeatedPacket == "X") {
                             ESP_LOGW(TAG, "Packet won't be Repeated (Missing WIDEn-N)");
                         } else {
-                            delay(500);
-                            LoRa_Utils::repeatPacket(digipeatedPacket, packet, currentBeacon->callsign);
+                            LoRa_Utils::repeatPacket(digipeatedPacket, packet, currentBeacon->callsign, 500);
                         }
                     }
                     lastHeardTracker = lastReceivedPacket.sender;

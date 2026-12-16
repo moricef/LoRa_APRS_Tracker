@@ -128,7 +128,7 @@ namespace BLUETOOTH_Utils {
     }
 
     void sendToLoRa() {
-        if (!shouldSendToLoRa) return;
+        if (!shouldSendToLoRa || !LoRa_Utils::txAvailable()) return;
         ESP_LOGD(TAG, "Tx %s", serialReceived.c_str());
         displayShow("BT Tx >>", "", serialReceived, 1000);
         LoRa_Utils::sendNewPacket(serialReceived);

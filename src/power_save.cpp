@@ -22,6 +22,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "power_save.h"
+#include "lora_utils.h"
 #include "wifi_utils.h"
 #include "battery_utils.h"
 #include "ble_utils.h"
@@ -76,12 +77,8 @@ namespace POWER_Save {
                                                          return BLK_WIFI_ON;
         if (bluetoothActive && !BLE_Utils::isSleeping())  return BLK_BLE_ON;
         if (BATTERY_Utils::isExternallyPowered())         return BLK_EXTERNAL_POWER;
-        // Pas de condition sur la radio. La reception est sur interruption
-        // (DIO1 -> setFlag), la trame attend dans le FIFO du SX1262 et 50 ms de
-        // retard ne la perdent pas. L'emission est bloquante dans
-        // sendNewPacket(), donc la boucle n'atteint pas loopEnd() pendant un TX.
-        // operationDone ne signifie pas "radio occupee" mais "quelque chose a
-        // lire" : le tester ici bloquait le ralentissement des la premiere trame.
+        // Traiter rapidement DIO, les echeances PTT et la seconde trame.
+        if (LoRa_Utils::txPending())                     return BLK_TX;
         return BLK_COUNT;
     }
 
@@ -179,6 +176,7 @@ namespace POWER_Save {
             case BLK_WIFI_ON:        return "WiFi on";
             case BLK_BLE_ON:         return "BLE on";
             case BLK_EXTERNAL_POWER: return "external power";
+            case BLK_TX:             return "LoRa TX";
             default:                 return "none";
         }
     }
