@@ -38,6 +38,7 @@
 static const char *TAG = "WebServer";
 
 extern Configuration               Config;
+extern bool                        sendUpdate;      // LoRa_APRS_Tracker.cpp
 
 extern const char web_index_html[] asm("_binary_index_html_gz_start");
 extern const char web_index_html_end[] asm("_binary_index_html_gz_end");
@@ -492,7 +493,7 @@ namespace WEB_Utils {
         String type = request->getParam("type", false)->value();
 
         if (type == "send-beacon") {
-            //lastBeaconTx = 0;
+            sendUpdate = true;      // same request as the BCN button, handled by the main loop
 
             request->send(200, "text/plain", "Beacon will be sent in a while");
         } else if (type == "reboot") {
