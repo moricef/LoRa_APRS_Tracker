@@ -93,30 +93,28 @@ namespace TELEMETRY_Utils {
         String equationPacket = "EQNS." + joinWithCommas(getEquationCoefficients());
         String tempPacket = APRSPacketLib::generateMessagePacket(currentBeacon->callsign, "APLVGL", Config.path, currentBeacon->callsign, equationPacket);
         displayShow("<<< TX >>>", "Telemetry Packet:", "Equation Coefficients", 100);
-        LoRa_Utils::sendNewPacket(tempPacket);
+        LoRa_Utils::sendNewPacket(tempPacket, false, nullptr, 3000);
     }
 
     void sendUnitLabels() {
         String unitPacket = "UNIT." + joinWithCommas(getUnitLabels());
         String tempPacket = APRSPacketLib::generateMessagePacket(currentBeacon->callsign, "APLVGL", Config.path, currentBeacon->callsign, unitPacket);
         displayShow("<<< TX >>>", "Telemetry Packet:", "Unit/Label", 100);
-        LoRa_Utils::sendNewPacket(tempPacket);
+        LoRa_Utils::sendNewPacket(tempPacket, false, nullptr, 3000);
     }
 
     void sendParameterNames() {
         String parameterPacket = "PARM." + joinWithCommas(getParameterNames());
         String tempPacket = APRSPacketLib::generateMessagePacket(currentBeacon->callsign, "APLVGL", Config.path, currentBeacon->callsign, parameterPacket);
         displayShow("<<< TX >>>", "Telemetry Packet:", "Parameter Name",100);
-        LoRa_Utils::sendNewPacket(tempPacket);
+        LoRa_Utils::sendNewPacket(tempPacket, false, nullptr, 3000);
     }
 
+    // Each 3 s gap starts after the preceding transmission, including PARM before the beacon.
     void sendEquationsUnitsParameters() {
         sendEquationCoefficients();
-        delay(3000);
         sendUnitLabels();
-        delay(3000);
         sendParameterNames();
-        delay(3000);
         sendStartTelemetry = false;
     }
 

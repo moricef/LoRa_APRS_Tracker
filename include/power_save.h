@@ -47,6 +47,7 @@ namespace POWER_Save {
         BLK_WIFI_ON,
         BLK_BLE_ON,
         BLK_EXTERNAL_POWER,
+        BLK_TX,
         BLK_COUNT
     };
 

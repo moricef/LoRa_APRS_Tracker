@@ -27,6 +27,7 @@ static const char *TAG = "UISettings";
 #include "board_pinout.h"
 #include "configuration.h"
 #include "lora_utils.h"
+#include "power_utils.h"
 #include "notification_utils.h"
 #include "station_utils.h"
 #include "storage_utils.h"
@@ -302,7 +303,7 @@ static void setup_item_bluetooth(lv_event_t *e) {
 
 static void setup_item_reboot(lv_event_t *e) {
     ESP_LOGD(TAG, "Reboot selected");
-    ESP.restart();
+    POWER_Utils::requestRestart();
 }
 
 static void setup_item_about(lv_event_t *e) {
@@ -1825,7 +1826,7 @@ static void setup_item_webconf(lv_event_t *e) {
 }
 
 bool UISettings::checkPendingWebConf() {
-    if (webconf_pending) {
+    if (webconf_pending && !LoRa_Utils::txPending()) {
         webconf_pending = false;
         openWebConf();
         return true;  // blocking — never actually returns until reboot
@@ -1926,6 +1927,7 @@ void UISettings::openWebConf() {
         webconf_reboot_requested = false;
 
         while (!webconf_reboot_requested) {
+            POWER_Utils::serviceShutdown();
             uint32_t now = millis();
             lv_tick_inc(now - last_tick);
             last_tick = now;
@@ -2051,6 +2053,7 @@ void UISettings::showBootWebConfig() {
         webconf_reboot_requested = false;
 
         while (!webconf_reboot_requested) {
+            POWER_Utils::serviceShutdown();
             uint32_t now = millis();
             lv_tick_inc(now - last_tick);
             last_tick = now;

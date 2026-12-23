@@ -1,0 +1,42 @@
+name: Host unit tests
+
+on:
+    push:
+    pull_request:
+
+jobs:
+    test:
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-python@v5
+              with:
+                  python-version: "3.11"
+
+            - name: Install PlatformIO Core
+              run: pip install --upgrade platformio
+
+            # Each environment builds only the sources its tests need, so each
+            # one runs only its own test folders.
+            - name: Pure helpers (Mic-E, reply-ack, received frames, digipeater, dashboard, loop saver)
+              run: pio test -e native -f test_mice_utils -f test_reply_ack_utils -f test_rx_frame_utils -f test_digi_utils -f test_dashboard_rx_line -f test_power_save_rules
+
+            - name: KISS
+              run: pio test -e test_kiss -f test_kiss_utils
+
+            - name: GPS filter
+              run: pio test -e test_map_gps -f test_map_gps_filter
+
+            - name: Native frame codec
+              run: pio test -e test_native_aprs -f test_native_aprs
+
+            - name: GPS chain
+              run: pio test -e test_integration -f test_integration
+
+            # Plain assert-based program (no GoogleTest), as in
+            # docs/tx_lora_non_bloquante.md.
+            - name: LoRa TX queue
+              run: |
+                  g++ -std=c++17 -Wall -Wextra -Werror -Iinclude test/lora_tx_host/test.cpp -o "$RUNNER_TEMP/check-lora-tx"
+                  "$RUNNER_TEMP/check-lora-tx"

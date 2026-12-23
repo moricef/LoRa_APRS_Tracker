@@ -58,8 +58,13 @@ namespace LoRa_Utils {
     DataRateConfig getDataRateConfig(int dataRate);
     int getNextDataRate(int currentDataRate);
     void setup();
-    void sendNewPacket(const String& newPacket, bool beacon = false);
-    void repeatPacket(const String& newPacket, const ReceivedLoRaPacket& received, const String& call);
+    // Producers and serviceTx run in loop(). Payloads are copied before return.
+    bool sendNewPacket(const String& newPacket, bool beacon = false,
+                       void (*onFinished)() = nullptr, uint32_t gapMs = 0);
+    void serviceTx();
+    bool txPending();
+    size_t txAvailable();
+    void repeatPacket(const String& newPacket, const ReceivedLoRaPacket& received, const String& call, uint32_t delayMs);
     void wakeRadio();
     ReceivedLoRaPacket receiveFromSleep();
     ReceivedLoRaPacket receivePacket();

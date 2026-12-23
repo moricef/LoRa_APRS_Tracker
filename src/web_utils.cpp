@@ -26,6 +26,7 @@
 #include "configuration.h"
 #include "lacf_tracker.h"
 #include "lora_utils.h"
+#include "power_utils.h"
 #include "web_utils.h"
 #include "wifi_utils.h"
 #include "display.h"
@@ -242,6 +243,9 @@ namespace WEB_Utils {
 
     void handleWriteConfiguration(AsyncWebServerRequest *request) {
         ESP_LOGI(TAG, "Got new config from www");
+        // Apply the posted settings on reboot. Replacing the live profile vector
+        // here would invalidate currentLoRaType while queued packets drain.
+        Configuration Config = ::Config;
 
         auto getParamStringSafe = [&](const String& name, const String& defaultValue = "") -> String {
             if (request->hasParam(name, true)) {
@@ -471,7 +475,7 @@ namespace WEB_Utils {
             
             displayToggle(false);
             delay(500);
-            ESP.restart();
+            POWER_Utils::requestRestart();
         } else {
             ESP_LOGE(TAG, "Error saving configuration!");
             String errorPage = "<!DOCTYPE html><html><head><title>Error</title></head><body>";
@@ -493,7 +497,7 @@ namespace WEB_Utils {
             request->send(200, "text/plain", "Beacon will be sent in a while");
         } else if (type == "reboot") {
             displayToggle(false);
-            ESP.restart();
+            POWER_Utils::requestRestart();
         } else {
             request->send(404, "text/plain", "Not Found");
         }

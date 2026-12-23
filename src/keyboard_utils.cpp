@@ -65,7 +65,6 @@ extern String           messageCallsign;
 extern String           messageText;
 extern bool             sendStandingUpdate;
 extern bool             flashlight;
-extern bool             digipeaterActive;
 extern bool             sosActive;
 extern uint8_t          winlinkStatus;
 extern String           winlinkMailNumber;
@@ -176,6 +175,7 @@ namespace KEYBOARD_Utils {
         
         else if (menuDisplay >= 60 && menuDisplay <= 64) {
             menuDisplay--;
+            if (menuDisplay == 61) menuDisplay = 60;    // 61 was the removed Digipeater entry
             if (menuDisplay < 60) menuDisplay = 64;
         }
         
@@ -293,6 +293,7 @@ namespace KEYBOARD_Utils {
 
         else if (menuDisplay >= 60 && menuDisplay <= 64) {
             menuDisplay++;
+            if (menuDisplay == 61) menuDisplay = 62;    // 61 was the removed Digipeater entry
             if (menuDisplay > 64) menuDisplay = 60;
         }
 
@@ -590,10 +591,6 @@ namespace KEYBOARD_Utils {
 
         else if (menuDisplay == 60) {
             if (Config.email != "") MSG_Utils::addToOutputBuffer(0, "9M2PJU-4", "posmsg " + String(Config.email));
-        } else if (menuDisplay == 61) {
-            digipeaterActive = !digipeaterActive;
-            displayShow("  EXTRAS", "", "     Digipeater", digipeaterActive ? "   Status --> ON" : "   Status --> OFF", "", "", 2000);
-            ESP_LOGW(TAG, "%s", digipeaterActive ? "Digipeater ON" : "Digipeater OFF");
         } else if (menuDisplay == 62) {
             sosActive = !sosActive;
             displayShow("  EXTRAS", "", "       S.O.S.", sosActive ? "   Status --> ON" : "   Status --> OFF", "", "", 2000);
@@ -620,7 +617,7 @@ namespace KEYBOARD_Utils {
             displayShow("", "", "  STARTING WiFi AP", 2000);
             Config.wifiAutoAP.active = true;
             Config.writeFile();
-            ESP.restart();
+            POWER_Utils::requestRestart();
         }
     }
 
@@ -702,7 +699,7 @@ namespace KEYBOARD_Utils {
             }
         } else if (menuDisplay == 260 && key == 13) {
             displayShow("", "", "    REBOOTING ...", 2000);
-            ESP.restart();
+            POWER_Utils::requestRestart();
         } else if (menuDisplay == 270 && key == 13) {
             #if defined(HAS_AXP192) || defined(HAS_AXP2101)
                 displayShow("", "", "    POWER OFF ...", 2000);
@@ -838,7 +835,7 @@ namespace KEYBOARD_Utils {
                 String packet = APRSPacketLib::generateBase91GPSBeaconPacket(currentBeacon->callsign, "APLVGL", Config.path, currentBeacon->overlay, APRSPacketLib::encodeGPSIntoBase91(gpsFix.latitude(), gpsFix.longitude(), gpsFix.heading(), gpsSpeedKnots(), currentBeacon->symbol, Config.sendAltitude, gpsAltFeet(), sendStandingUpdate));
                 packet += messageText;
                 displayShow("<<< TX >>>", "", packet,100);
-                LoRa_Utils::sendNewPacket(packet);       
+                if (!LoRa_Utils::sendNewPacket(packet)) return;
                 messageText = "";
                 menuDisplay = 63;
             } else if (key == 8) {

@@ -60,6 +60,8 @@ namespace POWER_Utils {
     void cpuRelax(CpuBoost user);
     void lowerCpuFrequency();
     void shutdown();
+    void requestRestart();
+    bool serviceShutdown();
 
 }
 

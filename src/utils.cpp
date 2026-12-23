@@ -123,7 +123,7 @@ namespace Utils {
                 uint32_t currentTime = millis();
                 uint32_t statusTx = currentTime - statusTime;
                 lastTx = currentTime - lastTxTime;
-                if (statusTx > 10 * 60 * 1000 && lastTx > 10 * 1000) {
+                if (statusTx > 10 * 60 * 1000 && lastTx > 10 * 1000 && LoRa_Utils::txAvailable()) {
                     ESP_LOGI(TAG, "Sending status packet: '%s'", currentBeacon->status.c_str());
                     LoRa_Utils::sendNewPacket(APRSPacketLib::generateStatusPacket(currentBeacon->callsign, "APLVGL", Config.path, currentBeacon->status));
                     statusUpdate = false;

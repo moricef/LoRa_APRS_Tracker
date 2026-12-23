@@ -25,6 +25,7 @@ static const char *TAG = "Dashboard";
 #include "custom_characters.h"
 #include "msg_utils.h"
 #include "storage_utils.h"
+#include "dashboard_rx_line.h"
 #include "utils.h"
 #include <TimeLib.h>
 #include <algorithm>
@@ -453,19 +454,11 @@ void updateLastRx() {
     }
 
     String text = "SOURCE    RSSI   SNR   RF-TX";
-    char line[128];
 
+    // No timestamp - details available in MSG > Frames
     for (size_t i = 0; i < entries.size(); i++) {
         const DashboardRxEntry &e = entries[i];
-
-        // Same colour code as the Frames tab: direct = green, digipeated = orange
-        // (LV_PALETTE_GREEN 0x4CAF50 / LV_PALETTE_ORANGE 0xFF9800).
-        const char *col = e.isDirect ? "4CAF50" : "FF9800";
-
-        // No timestamp - details available in MSG > Frames
-        snprintf(line, sizeof(line), "\n#%s %-9.9s %4d   %3.0f   %-9.9s#",
-                 col, e.callsign.c_str(), e.rssi, e.snr, e.rfTransmitter.c_str());
-        text += line;
+        text += DashboardRxLine::format(e.isDirect, e.callsign, e.rssi, e.snr, e.rfTransmitter);
     }
     lv_label_set_text(label_last_rx, text.c_str());
     }
