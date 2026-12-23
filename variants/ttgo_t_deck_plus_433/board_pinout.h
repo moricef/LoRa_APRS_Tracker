@@ -68,5 +68,9 @@
     #define SPK_I2S_PORT        I2S_NUM_0
     #define MIC_I2S_SAMPLE_RATE 16000
     #define MIC_I2S_PORT        I2S_NUM_1
+    #define MIC_I2S_MCLK        48
+    #define MIC_I2S_WS          21
+    #define MIC_I2S_BCK         47
+    #define MIC_I2S_DIN         14
 
 #endif

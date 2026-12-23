@@ -56,6 +56,7 @@ extern uint32_t last_tick;
 
 // Map screen pointer (defined in map_state.cpp)
 #include "map_state.h"
+#include "power_utils.h"
 
 // =============================================================================
 // Module State - Screen Pointers
@@ -655,7 +656,7 @@ static void eco_switch_changed(lv_event_t *e) {
             screenDimmed = false;
             displaySetBrightness(screenBrightness);
             if (lv_scr_act() == MapState::screen_map) {
-                setCpuFrequencyMhz(240);
+                POWER_Utils::cpuBoost(POWER_Utils::CPU_BOOST_MAP);
                 ESP_LOGI(TAG, "Eco mode disabled, CPU boosted to %d MHz (map)",
                          getCpuFrequencyMhz());
             }

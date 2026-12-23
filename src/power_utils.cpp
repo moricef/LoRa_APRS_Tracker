@@ -441,6 +441,18 @@ namespace POWER_Utils {
         #endif
     }
 
+    static uint8_t cpuBoostUsers = 0;
+
+    void cpuBoost(CpuBoost user) {
+        cpuBoostUsers |= user;
+        if (getCpuFrequencyMhz() != 240) setCpuFrequencyMhz(240);
+    }
+
+    void cpuRelax(CpuBoost user) {
+        cpuBoostUsers &= ~user;
+        if (cpuBoostUsers == 0) setCpuFrequencyMhz(80);
+    }
+
     void lowerCpuFrequency() {
         if (setCpuFrequencyMhz(80)) {
             ESP_LOGI(TAG, "CPU frequency lowered to %d MHz", getCpuFrequencyMhz());

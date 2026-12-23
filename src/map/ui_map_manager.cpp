@@ -42,6 +42,7 @@
 #include "lvgl_ui.h"
 #include "map_gps_filter.h"
 #include "trace_sd.h"
+#include "power_utils.h"
 #include <esp_task_wdt.h>
 #include <esp_log.h>
 
@@ -315,7 +316,7 @@ void create_map_screen() {
     map_info_bar = nullptr;
 
     // Boost CPU to 240 MHz for smooth map rendering
-    setCpuFrequencyMhz(240);
+    POWER_Utils::cpuBoost(POWER_Utils::CPU_BOOST_MAP);
     ESP_LOGI(TAG, "CPU boosted to %d MHz", getCpuFrequencyMhz());
 
     // Set initial position from GPS if available (needed for GPS-based region matching)

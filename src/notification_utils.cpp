@@ -21,10 +21,15 @@
 #include "board_pinout.h"
 
 #ifdef HAS_I2S
-    #pragma GCC diagnostic push
-    #pragma GCC diagnostic ignored "-Wcpp"
-    #include "driver/i2s.h"
-    #pragma GCC diagnostic pop
+    // The two I2S drivers cannot coexist in one firmware: ESP-IDF 5 boards use
+    // the channel driver, ESP-IDF 4.4 boards only have the legacy one.
+    #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+        #include <atomic>
+        #include <driver/i2s_std.h>
+        #define I2S_CHANNEL_DRIVER
+    #else
+        #include "driver/i2s.h"
+    #endif
     #include <math.h>
 
     #define I2S_SAMPLE_RATE     44100
@@ -33,6 +38,16 @@
     #define MAX_AMPLITUDE       32767
 
     bool i2sInitialized = false;
+
+    #ifdef I2S_CHANNEL_DRIVER
+        #define I2S_DMA_BUFFERS 8
+        #define I2S_DMA_FRAMES  64
+
+        static const char *TAG = "Notification";
+        static i2s_chan_handle_t        speaker = nullptr;
+        static std::atomic<bool>        speakerReserved{false};
+        static std::atomic<uint32_t>    speakerUnderflows{0};
+    #endif
 #endif
 
 uint8_t channel                 = 0;
@@ -51,6 +66,19 @@ extern bool             digipeaterActive;
 namespace NOTIFICATION_Utils {
 
 #ifdef HAS_I2S
+    #ifdef VOICE_LOOPBACK
+    static bool IRAM_ATTR onSpeakerUnderflow(i2s_chan_handle_t, i2s_event_data_t *, void *) {
+        speakerUnderflows.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    static esp_err_t registerUnderflowCounter() {
+        i2s_event_callbacks_t callbacks = {};
+        callbacks.on_send_q_ovf = onSpeakerUnderflow;
+        return i2s_channel_register_event_callback(speaker, &callbacks, nullptr);
+    }
+    #endif
+
     void initI2S() {
         if (i2sInitialized) return;
 
@@ -67,6 +95,37 @@ namespace NOTIFICATION_Utils {
         delay(250);
         #endif
 
+        #ifdef I2S_CHANNEL_DRIVER
+        i2s_chan_config_t channelConfig = I2S_CHANNEL_DEFAULT_CONFIG(SPK_I2S_PORT, I2S_ROLE_MASTER);
+        channelConfig.dma_desc_num  = I2S_DMA_BUFFERS;
+        channelConfig.dma_frame_num = I2S_DMA_FRAMES;
+        channelConfig.auto_clear    = true;     // silence when nothing is written
+
+        i2s_std_config_t config = {};
+        config.clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(I2S_SAMPLE_RATE);
+        config.slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
+        config.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+        config.gpio_cfg.mclk = I2S_GPIO_UNUSED;
+        config.gpio_cfg.bclk = static_cast<gpio_num_t>(DAC_I2S_BCK);
+        config.gpio_cfg.ws   = static_cast<gpio_num_t>(DAC_I2S_WS);
+        config.gpio_cfg.dout = static_cast<gpio_num_t>(DAC_I2S_DOUT);
+        config.gpio_cfg.din  = I2S_GPIO_UNUSED;
+
+        esp_err_t err = i2s_new_channel(&channelConfig, &speaker, nullptr);
+        if (err == ESP_OK) {
+            err = i2s_channel_init_std_mode(speaker, &config);
+            #ifdef VOICE_LOOPBACK
+            if (err == ESP_OK) err = registerUnderflowCounter();
+            #endif
+            if (err == ESP_OK) err = i2s_channel_enable(speaker);
+            if (err != ESP_OK) i2s_del_channel(speaker);
+        }
+        if (err != ESP_OK) {
+            speaker = nullptr;
+            ESP_LOGE(TAG, "Speaker setup: %s", esp_err_to_name(err));
+            return;
+        }
+        #else
         i2s_config_t i2s_config = {
             .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
             .sample_rate = I2S_SAMPLE_RATE,
@@ -90,11 +149,18 @@ namespace NOTIFICATION_Utils {
 
         i2s_driver_install(SPK_I2S_PORT, &i2s_config, 0, NULL);
         i2s_set_pin(SPK_I2S_PORT, &pin_config);
+        #endif
         i2sInitialized = true;
     }
 
     void playToneI2S(int frequency, uint8_t duration) {
+        #ifdef I2S_CHANNEL_DRIVER
+        if (speakerReserved) return;    // a beep never waits for, nor cuts into, voice
+        #endif
         initI2S();
+        #ifdef I2S_CHANNEL_DRIVER
+        if (!speaker) return;
+        #endif
 
         // Calculate amplitude with logarithmic curve for natural volume perception
         // Quadratic curve: 50% slider = 25% amplitude, 70% = 49%, 100% = 100%
@@ -118,7 +184,12 @@ namespace NOTIFICATION_Utils {
         }
 
         size_t bytesWritten;
+        #ifdef I2S_CHANNEL_DRIVER
+        // Bounded: the tone itself lasts at most 255 ms.
+        i2s_channel_write(speaker, samples, numSamples * sizeof(int16_t), &bytesWritten, 1000);
+        #else
         i2s_write(SPK_I2S_PORT, samples, numSamples * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
+        #endif
 
         free(samples);
         delay(pauseDuration);
@@ -127,6 +198,53 @@ namespace NOTIFICATION_Utils {
     void playTone(int frequency, uint8_t duration) {
         playToneI2S(frequency, duration);
     }
+
+    #ifdef VOICE_LOOPBACK
+    static bool setSpeakerRate(uint32_t rate) {
+        i2s_std_clk_config_t clock = I2S_STD_CLK_DEFAULT_CONFIG(rate);
+        esp_err_t err = i2s_channel_disable(speaker);
+        if (err == ESP_OK) err = i2s_channel_reconfig_std_clock(speaker, &clock);
+        const esp_err_t enabled = i2s_channel_enable(speaker);
+        if (err == ESP_OK) err = enabled;
+        if (err != ESP_OK) ESP_LOGE(TAG, "Speaker rate %u: %s", (unsigned)rate, esp_err_to_name(err));
+        return err == ESP_OK;
+    }
+
+    void speakerReserve() {
+        initI2S();
+        speakerReserved = true;
+    }
+
+    void speakerRelease() { speakerReserved = false; }
+
+    bool speakerOpen(uint32_t rate) {
+        if (!speaker || !setSpeakerRate(rate)) return false;
+        speakerUnderflows = 0;
+        return true;
+    }
+
+    bool speakerWrite(const int16_t *samples, size_t count, uint32_t timeoutMs) {
+        const float normalized = Config.notification.volume / 100.0f;
+        const float volume = normalized * normalized;   // same curve as the beeps
+        int16_t scaled[64];
+        while (count > 0) {
+            const size_t n = min(count, sizeof(scaled) / sizeof(scaled[0]));
+            for (size_t i = 0; i < n; i++) scaled[i] = static_cast<int16_t>(samples[i] * volume);
+            size_t written = 0;
+            if (i2s_channel_write(speaker, scaled, n * sizeof(int16_t), &written, timeoutMs) != ESP_OK) return false;
+            samples += n;
+            count   -= n;
+        }
+        return true;
+    }
+
+    uint32_t speakerClose() {
+        const uint32_t underflows = speakerUnderflows;
+        delay(40);      // the DMA still holds up to 512 samples, 32 ms at 16 kHz
+        setSpeakerRate(I2S_SAMPLE_RATE);
+        return underflows;
+    }
+    #endif
 #else
     void playTone(int frequency, uint8_t duration) {
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)

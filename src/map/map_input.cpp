@@ -23,6 +23,7 @@
 #include "ui_map_manager.h"  // For SCREEN_WIDTH, SCREEN_HEIGHT, MAP_VISIBLE_HEIGHT, MAP_MARGIN_X/Y, MAP_TILE_SIZE, redraw_map_canvas
 #include "ui_dashboard.h"
 #include "ble_utils.h"
+#include "power_utils.h"
 
 using namespace MapState;
 extern bool bluetoothActive;
@@ -122,7 +123,7 @@ namespace MapInput {
             map_refresh_timer = nullptr;
         }
         MapTiles::stopTilePreloadTask();
-        setCpuFrequencyMhz(80);
+        POWER_Utils::cpuRelax(POWER_Utils::CPU_BOOST_MAP);
         ESP_LOGI(TAG, "CPU reduced to %d MHz", getCpuFrequencyMhz());
         ESP_LOGI(TAG, "After MAP exit - DRAM: %u  PSRAM: %u  Largest DRAM block: %u",
                       heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

@@ -53,6 +53,11 @@ namespace POWER_Utils {
     bool begin(TwoWire &port);
     void setup();
 
+    // 240 MHz while the map or the audio needs it, 80 MHz once neither does.
+    // Main loop only.
+    enum CpuBoost : uint8_t { CPU_BOOST_MAP = 1, CPU_BOOST_AUDIO = 2 };
+    void cpuBoost(CpuBoost user);
+    void cpuRelax(CpuBoost user);
     void lowerCpuFrequency();
     void shutdown();
 

@@ -52,6 +52,7 @@ static const char *TAG = "LVGL";
 #include "ui_settings.h"     // Settings screens module
 #include "ui_dashboard.h"    // Dashboard screen module
 #include "ui_messaging.h"    // Messaging screens module
+#include "power_utils.h"
 
 // Symbols shared with non-LVGL builds (defined in shared_symbols.cpp)
 extern SemaphoreHandle_t spiMutex;
@@ -175,7 +176,7 @@ static void touch_read_cb(lv_indev_drv_t *drv, lv_indev_data_t *data) {
       screenDimmed = false;
       absorbTouchUntilRelease = true;   // ce toucher réveille, il ne doit pas cliquer
       if (lv_scr_act() == MapState::screen_map) {
-        setCpuFrequencyMhz(240);
+        POWER_Utils::cpuBoost(POWER_Utils::CPU_BOOST_MAP);
         ESP_LOGI(TAG, "Screen woken up, CPU boosted to %d MHz (map)",
                       getCpuFrequencyMhz());
         UIMapManager::redraw_map_canvas();
@@ -477,7 +478,7 @@ namespace LVGL_UI {
       displayWake();
       displaySetBrightness(screenBrightness);
       if (lv_scr_act() == MapState::screen_map) {
-        setCpuFrequencyMhz(240);
+        POWER_Utils::cpuBoost(POWER_Utils::CPU_BOOST_MAP);
         UIMapManager::redraw_map_canvas();
       }
       SD_Logger::logScreenState(false);
@@ -838,7 +839,7 @@ namespace LVGL_UI {
         if (screenLocked) displaySleep();
         // Reduce CPU to 80 MHz if on map screen
         if (lv_scr_act() == MapState::screen_map) {
-          setCpuFrequencyMhz(80);
+          POWER_Utils::cpuRelax(POWER_Utils::CPU_BOOST_MAP);
           ESP_LOGI(TAG,
               "Screen dimmed (eco mode), CPU reduced to %d MHz (map)",
               getCpuFrequencyMhz());

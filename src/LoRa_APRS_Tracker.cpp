@@ -57,6 +57,7 @@ static const char *TAG = "Main";
 #include "configuration.h"
 #include "battery_utils.h"
 #include "power_save.h"
+#include "voice_loopback.h"
 #include "station_utils.h"
 #include "board_pinout.h"
 #include "button_utils.h"
@@ -560,6 +561,9 @@ void loop() {
     #ifdef USE_LVGL_UI
         UIMapManager::updateOwnPosition();   // own position and trace, any screen
         LVGL_UI::loop();
+        #ifdef VOICE_LOOPBACK
+        VOICE_Loopback::loop();
+        #endif
     #endif
 
     // Reset watchdog timer
