@@ -12,6 +12,7 @@
 #include <Arduino.h>
 #include <LovyanGFX.hpp>
 #include <lvgl.h>
+#include <algorithm>
 #include <atomic>
 #include <math.h>
 #include <driver/i2s_tdm.h>
@@ -35,8 +36,19 @@ namespace VOICE_Loopback {
     static const size_t   MIN_FRAMES   = SAMPLE_RATE / 5;       // shorter presses are ignored
     static const size_t   SKIP_BLOCKS  = 10;                    // 100 ms for the ADC to settle
     static const uint32_t IO_TIMEOUT_MS = 200;
-    static const int      TARGET_PEAK  = 23000;                 // about -3 dBFS
-    static const float    MAX_GAIN     = 8.0f;
+    // Speech processing before playback (high-pass, compressor, soft limiter).
+    static const float    HPF_HZ          = 300.0f;    // the small speaker does not render lower
+    static const float    PRESENCE_HZ     = 2000.0f;   // where the speaker is most efficient
+    static const float    PRESENCE_DB     = 6.0f;
+    static const float    ATTACK_MS       = 5.0f;
+    static const float    RELEASE_MS      = 60.0f;     // short, so the gain drops right after the last word
+    static const float    GAIN_RISE_MS    = 50.0f;     // gain increases are slowed to avoid pumping
+    static const float    TARGET_ENVELOPE = 15500.0f;  // mean |x| aimed at, about -9 dBFS RMS
+    static const size_t   TRIM_END_FRAMES = SAMPLE_RATE / 10;   // 100 ms: release of the MIC button
+    static const size_t   FADE_FRAMES     = SAMPLE_RATE / 100;  // 10 ms fade in and out
+    static const float    MAX_GAIN        = 16.0f;     // +24 dB
+    static const float    GATE_FACTOR     = 2.5f;      // below this many times the noise floor: no boost
+    static const float    LIMIT_KNEE      = 24000.0f;  // soft limiter starts here, never exceeds 32767
 
     enum State : uint8_t { IDLE, RECORDING, PLAYING, FINISHED };
 
@@ -54,9 +66,14 @@ namespace VOICE_Loopback {
     struct Report {
         const char *error;
         size_t   frames;
+        size_t   playFrames;     // frames minus the trimmed end
         float    rms[SLOTS];
         int      peak[SLOTS];
-        float    gain;
+        float    noiseFloor;     // 20th percentile of the 10 ms block RMS of the microphone slot
+        float    gainAverage;    // compressor gain over the samples above the gate
+        float    gainMax;
+        float    outRms;
+        int      outPeak;
         uint32_t recordMs;
         uint32_t playMs;
         uint32_t rxOverflows;
@@ -70,7 +87,8 @@ namespace VOICE_Loopback {
     // ---------------------------------------------------------------- ES7210
 
     static const int     ES7210_ADDR = 0x40;
-    static const uint8_t ES7210_GAIN = 0x06;    // 3 dB steps: 18 dB (30 dB clips on close speech)
+    static const uint8_t ES7210_GAIN = 0x08;    // 3 dB steps: 24 dB (30 dB clips on close speech,
+                                                // 18 dB leaves normal speech at the 8x playback limit)
 
     static bool writeReg(uint8_t reg, uint8_t value) {
         return lgfx::v1::i2c::writeRegister8(0, ES7210_ADDR, reg, value, 0, 400000).has_value();
@@ -178,9 +196,112 @@ namespace VOICE_Loopback {
             && got == wanted;
     }
 
-    // Measures the four slots, then packs the microphone slot as mono at the
-    // start of buffer.
+    // Noise floor of the microphone slot: 20th percentile of the RMS of its
+    // 10 ms blocks, with the DC offset removed.
+    static float noiseFloor(int mean) {
+        const size_t blocks = report.frames / BLOCK_FRAMES;
+        float *rms = static_cast<float *>(heap_caps_malloc(blocks * sizeof(float), MALLOC_CAP_SPIRAM));
+        if (!rms) return 0.0f;
+        for (size_t b = 0; b < blocks; b++) {
+            uint64_t energy = 0;
+            for (size_t i = b * BLOCK_FRAMES; i < (b + 1) * BLOCK_FRAMES; i++) {
+                const int v = buffer[i * SLOTS + MIC_SLOT] - mean;
+                energy += static_cast<uint64_t>(static_cast<int64_t>(v) * v);
+            }
+            rms[b] = sqrtf(static_cast<float>(energy) / BLOCK_FRAMES);
+        }
+        float *nth = rms + blocks / 5;
+        std::nth_element(rms, nth, rms + blocks);
+        const float floorRms = *nth;
+        heap_caps_free(rms);
+        return floorRms;
+    }
+
+    // Keeps |x| below 32767 without a hard clip: linear up to LIMIT_KNEE,
+    // then a tanh curve towards full scale.
+    static float softLimit(float x) {
+        const float a = fabsf(x);
+        if (a <= LIMIT_KNEE) return x;
+        const float room = 32767.0f - LIMIT_KNEE;
+        const float y = LIMIT_KNEE + room * tanhf((a - LIMIT_KNEE) / room);
+        return x < 0 ? -y : y;
+    }
+
+    // Speech processing of the microphone slot, written as mono at the start
+    // of buffer: DC removal, high-pass, compressor with a noise gate, soft
+    // limiter. Writing sample i only after reading interleaved frame i is safe
+    // because i <= i * SLOTS + MIC_SLOT.
+    static void processVoice(int mean) {
+        const float fs = static_cast<float>(SAMPLE_RATE);
+
+        // Second-order Butterworth high-pass (RBJ cookbook).
+        const float w0 = 2.0f * static_cast<float>(M_PI) * HPF_HZ / fs;
+        const float cw = cosf(w0);
+        const float alpha = sinf(w0) / (2.0f * 0.70710678f);
+        const float a0 = 1.0f + alpha;
+        const float b0 = (1.0f + cw) / 2.0f / a0, b1 = -(1.0f + cw) / a0, b2 = b0;
+        const float a1 = -2.0f * cw / a0, a2 = (1.0f - alpha) / a0;
+        float x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+
+        // Presence boost: peaking filter (RBJ cookbook), Q = 1.
+        const float pA  = powf(10.0f, PRESENCE_DB / 40.0f);
+        const float pw0 = 2.0f * static_cast<float>(M_PI) * PRESENCE_HZ / fs;
+        const float pcw = cosf(pw0);
+        const float pal = sinf(pw0) / 2.0f;
+        const float pa0 = 1.0f + pal / pA;
+        const float pb0 = (1.0f + pal * pA) / pa0, pb1 = -2.0f * pcw / pa0, pb2 = (1.0f - pal * pA) / pa0;
+        const float pa1 = -2.0f * pcw / pa0, pa2 = (1.0f - pal / pA) / pa0;
+        float px1 = 0, px2 = 0, py1 = 0, py2 = 0;
+
+        const float attack  = expf(-1.0f / (ATTACK_MS * 0.001f * fs));
+        const float release = expf(-1.0f / (RELEASE_MS * 0.001f * fs));
+        const float rise    = expf(-1.0f / (GAIN_RISE_MS * 0.001f * fs));
+        // Mean |x| of noise is about 0.8 times its RMS.
+        const float gate = GATE_FACTOR * 0.8f * report.noiseFloor;
+
+        float envelope = 0, gain = 1.0f;
+        double gainSum = 0, energy = 0;
+        size_t gainCount = 0;
+        report.gainMax = 1.0f;
+        report.outPeak = 0;
+
+        // The last TRIM_END_FRAMES hold the release of the MIC button: dropped.
+        report.playFrames = report.frames - TRIM_END_FRAMES;
+        for (size_t i = 0; i < report.playFrames; i++) {
+            const float x = static_cast<float>(buffer[i * SLOTS + MIC_SLOT] - mean);
+            const float hp = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1; x1 = x; y2 = y1; y1 = hp;
+            const float h = pb0 * hp + pb1 * px1 + pb2 * px2 - pa1 * py1 - pa2 * py2;
+            px2 = px1; px1 = hp; py2 = py1; py1 = h;
+
+            const float level = fabsf(h);
+            const float k = level > envelope ? attack : release;
+            envelope = k * envelope + (1.0f - k) * level;
+
+            const bool speech = envelope > gate;
+            const float wanted = speech ? constrain(TARGET_ENVELOPE / envelope, 1.0f, MAX_GAIN) : 1.0f;
+            const float g = wanted < gain ? attack : rise;
+            gain = g * gain + (1.0f - g) * wanted;
+            if (speech) { gainSum += gain; gainCount++; }
+            if (gain > report.gainMax) report.gainMax = gain;
+
+            float fade = 1.0f;
+            if (i < FADE_FRAMES) fade = static_cast<float>(i) / FADE_FRAMES;
+            else if (i + FADE_FRAMES > report.playFrames) fade = static_cast<float>(report.playFrames - i) / FADE_FRAMES;
+            const float out = softLimit(h * gain) * fade;
+            const int16_t o = static_cast<int16_t>(constrain(out, -32767.0f, 32767.0f));
+            buffer[i] = o;
+            energy += static_cast<double>(o) * o;
+            if (abs(o) > report.outPeak) report.outPeak = abs(o);
+        }
+        report.gainAverage = gainCount ? static_cast<float>(gainSum / gainCount) : 1.0f;
+        report.outRms = sqrtf(static_cast<float>(energy / report.playFrames));
+    }
+
+    // Measures the four slots, then packs the processed microphone slot as
+    // mono at the start of buffer.
     static void extractVoice() {
+        int micMean = 0;
         for (size_t s = 0; s < SLOTS; s++) {
             int64_t sum = 0;
             for (size_t i = 0; i < report.frames; i++) sum += buffer[i * SLOTS + s];
@@ -194,14 +315,11 @@ namespace VOICE_Loopback {
             }
             report.rms[s]  = sqrtf(static_cast<float>(energy) / report.frames);
             report.peak[s] = peak;
+            if (s == MIC_SLOT) micMean = mean;
         }
 
-        const int peak = report.peak[MIC_SLOT];
-        report.gain = peak > 0 ? constrain(static_cast<float>(TARGET_PEAK) / peak, 1.0f, MAX_GAIN) : 1.0f;
-        for (size_t i = 0; i < report.frames; i++) {
-            const float v = buffer[i * SLOTS + MIC_SLOT] * report.gain;
-            buffer[i] = static_cast<int16_t>(constrain(v, -32768.0f, 32767.0f));
-        }
+        report.noiseFloor = noiseFloor(micMean);
+        processVoice(micMean);
     }
 
     static void record() {
@@ -221,7 +339,7 @@ namespace VOICE_Loopback {
     static void play() {
         if (!NOTIFICATION_Utils::speakerOpen(SAMPLE_RATE)) { report.error = "speaker setup"; return; }
         const int64_t start = esp_timer_get_time();
-        for (size_t done = 0; done < report.frames; done += BLOCK_FRAMES) {
+        for (size_t done = 0; done < report.playFrames; done += BLOCK_FRAMES) {
             if (!NOTIFICATION_Utils::speakerWrite(buffer + done, BLOCK_FRAMES, IO_TIMEOUT_MS)) {
                 report.error = "speaker write";
                 break;
@@ -304,8 +422,10 @@ namespace VOICE_Loopback {
                 ESP_LOGI(TAG, "  slot %u: rms %.0f, peak %d%s", (unsigned)s, report.rms[s], report.peak[s],
                          s == MIC_SLOT ? "  <- played" : "");
             }
-            ESP_LOGI(TAG, "  playback gain %.1f, task stack left %u bytes, failures so far %u",
-                     report.gain, (unsigned)report.stackFree, (unsigned)failures);
+            ESP_LOGI(TAG, "  processed: noise floor %.0f, gain avg %.1f max %.1f, output rms %.0f peak %d",
+                     report.noiseFloor, report.gainAverage, report.gainMax, report.outRms, report.outPeak);
+            ESP_LOGI(TAG, "  task stack left %u bytes, failures so far %u",
+                     (unsigned)report.stackFree, (unsigned)failures);
         }
         release();
         logMemory("after cycle");

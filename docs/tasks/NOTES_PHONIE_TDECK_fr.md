@@ -1,12 +1,17 @@
 # Phonie T‑Deck : notes de reprise
 
-**23 décembre 2026** · Étapes 0 et 1 du [plan](PLAN_PHONIE_TDECK_fr.md) · Code au commit `168f7d9`
+**23 décembre 2026** · Étapes 0 et 1 du [plan](PLAN_PHONIE_TDECK_fr.md)
 
 ## État
 
-La boucle micro → PSRAM → haut-parleur fonctionne sur T‑Deck Plus 433 : la voix est relue et intelligible. Le critère de passage de l'étape 1 n'est pas encore atteint, faute d'essais avec la carte ouverte.
+**Étape 1 validée sur T‑Deck Plus 433.** La boucle micro → PSRAM → haut-parleur fonctionne, la voix relue est intelligible et à un niveau jugé bon par Fabrice. 21 cycles réussis sur 21, dont 9 carte ouverte et 2 avec extinction de l'écran pendant la relecture. Bips, clavier, carte et réception APRS vérifiés.
 
-Le firmware essayé est la première version (gain 30 dB, voie choisie automatiquement). Le commit `168f7d9` corrige ces deux points. Il compile, mais n'a pas encore été essayé sur l'appareil.
+## Réglage retenu
+
+- **Micro :** ES7210 à 24 dB, voie TDM 1. À 18 dB, la voix normale restait en butée du gain de relecture.
+- **Traitement avant relecture :** retrait du continu, passe-haut 300 Hz, présence +6 dB vers 2 kHz, compresseur (attaque 5 ms, relâchement 60 ms, montée du gain 50 ms, cible environ −9 dBFS, gain ×1 à ×16), porte de bruit à 2,5 fois le bruit de fond mesuré à chaque prise, limiteur doux au-dessus de 24 000.
+- **Fin de prise :** les 100 dernières ms (relâchement du bouton) sont coupées, fondu de 10 ms au début et à la fin.
+- Ce traitement servira aussi avant l'encodage, à l'émission.
 
 ## Choix faits
 
@@ -28,17 +33,17 @@ Le firmware essayé est la première version (gain 30 dB, voie choisie automatiq
 
 - **Témoin, après fermeture de la carte :** 186 835 puis 186 567 octets de RAM interne libre, plus grand bloc inchangé. PSRAM libre carte ouverte : 2 044 Kio.
 - **Phonie, écran d'accueil :** 19 appuis, dont 13 relus et 6 ignorés car plus courts que 0,2 s. Aucun débordement, trou audio, échec ni redémarrage.
-- **Micro :** la voix est sur les voies TDM 0 et 1, les voies 2 et 3 ne portent que du bruit. À 30 dB, six essais sur les neuf où la voix est nette saturent ou presque (crêtes de 27 000 à 33 000), les trois derniers non (10 000 à 21 000). Le gain est passé à 18 dB et la voie 1 est fixée. Si la voix normale sort trop faible, essayer 24 dB.
+- **Micro :** la voix est sur les voies TDM 0 et 1, les voies 2 et 3 ne portent que du bruit. À 30 dB, six essais sur les neuf où la voix est nette saturent ou presque (crêtes de 27 000 à 33 000), les trois derniers non (10 000 à 21 000). À 18 dB, crêtes de 2 100 à 2 300 en voix normale et gain de relecture en butée (×8). À 24 dB, crêtes de 3 000 à 4 800 en voix normale et 9 000 à 10 000 en voix forte, sans saturation.
+- **Traitement :** gain moyen du compresseur de 12 à 15,6 en voix normale, 7 à 9 en voix forte ; niveau moyen de sortie de 6 500 à 8 000 ; crêtes tenues sous 32 767 par le limiteur. Le bip (sinusoïde pleine échelle à 1,1-1,5 kHz) reste plus fort que la voix : c'est attendu.
+- **Carte ouverte (cycles 6 à 14) :** RAM interne libre stable à 185 439 octets dès le cycle 8, PSRAM 2 073 216, plus grand bloc 98 304, minimum 26 044. CPU maintenu à 240 MHz par la carte après chaque cycle.
+- **Mode éco de l'écran :** extinction pendant la relecture sans trou audio (cycles 20 et 21). Pendant une capture, l'écran ne s'éteint pas : le doigt sur « MIC » compte comme activité. À revoir si le PTT passe sur une touche ou un bouton physique. « MIC » répond après chaque déverrouillage.
 
 ## Reste à faire
 
-1. Essayer `168f7d9` : niveau, clarté, voix normale et voix forte.
-2. Dix cycles avec la carte ouverte, en relevant la mémoire.
-3. Extinction de l'écran pendant une capture, puis pendant une relecture.
-4. Vérifier bips (hauteur et volume comme avant), clavier, carte, balise et réception APRS.
-5. Savoir si les appuis « trop courts » étaient de simples tapotements ou un défaut du tactile.
-6. Expliquer l'écart du plus grand bloc interne : refaire plusieurs démarrages de chaque version.
-7. Compiler `crowpanel_advance_35` et `ttgo_t_deck_plus_868`, touchés par le changement mais pas encore vérifiés.
+1. Savoir si les appuis « trop courts » étaient de simples tapotements ou un défaut du tactile.
+2. Expliquer l'écart du plus grand bloc interne : refaire plusieurs démarrages de chaque version.
+3. Compiler `crowpanel_advance_35` et `ttgo_t_deck_plus_868`, touchés par le changement mais pas encore vérifiés.
+4. Avant l'étape 3, intégrer l'émission LoRa non bloquante (`feature/non-blocking-tx`), absente de cette branche.
 
 ## Commandes
 
