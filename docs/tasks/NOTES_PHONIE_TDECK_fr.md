@@ -40,10 +40,10 @@
 
 ## Reste à faire
 
-1. Savoir si les appuis « trop courts » étaient de simples tapotements ou un défaut du tactile.
-2. Expliquer l'écart du plus grand bloc interne : refaire plusieurs démarrages de chaque version.
-3. Compiler `crowpanel_advance_35` et `ttgo_t_deck_plus_868`, touchés par le changement mais pas encore vérifiés.
-4. Avant l'étape 3, intégrer l'émission LoRa non bloquante (`feature/non-blocking-tx`), absente de cette branche.
+1. Compiler `crowpanel_advance_35` et écouter ses bips : il n'a pas de micro, mais son haut-parleur passe par le nouveau pilote I²S des bips.
+2. Avant l'étape 3, intégrer l'émission LoRa non bloquante (`feature/non-blocking-tx`), absente de cette branche.
+
+Les appuis « trop courts » de la première session étaient des appuis manqués par Fabrice, pas un défaut du tactile.
 
 ## Commandes
 
