@@ -33,3 +33,10 @@ jobs:
 
             - name: GPS chain
               run: pio test -e test_integration -f test_integration
+
+            # Plain assert-based program (no GoogleTest), as in
+            # docs/tx_lora_non_bloquante.md.
+            - name: LoRa TX queue
+              run: |
+                  g++ -std=c++17 -Wall -Wextra -Werror -Iinclude test/lora_tx_host/test.cpp -o "$RUNNER_TEMP/check-lora-tx"
+                  "$RUNNER_TEMP/check-lora-tx"
