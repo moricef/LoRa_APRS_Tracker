@@ -36,6 +36,9 @@ void MapGPSFilter::reset() {
     lastValidTime = 0;
     lastRawLat = 0.0;
     lastRawLon = 0.0;
+    jumpLat = 0.0;
+    jumpLon = 0.0;
+    jumpCount = 0;
     ownTraceCount = 0;
     ownTraceHead = 0;
     memset(ownTrace, 0, sizeof(ownTrace));
@@ -57,6 +60,19 @@ void MapGPSFilter::forcePosition(double lat, double lon) {
         lastValidTime    = MILLIS();
         xSemaphoreGive(_mutex);
     }
+}
+
+// Counts consecutive rejected fixes that agree with each other (within
+// JUMP_CONFIRM_RADIUS_M). True once there are JUMP_CONFIRM_FIXES of them.
+bool MapGPSFilter::confirmJump(double lat, double lon) {
+    if (jumpCount > 0 && calcDist(jumpLat, jumpLon, lat, lon) <= JUMP_CONFIRM_RADIUS_M) {
+        jumpCount++;
+    } else {
+        jumpLat = lat;
+        jumpLon = lon;
+        jumpCount = 1;
+    }
+    return jumpCount >= JUMP_CONFIRM_FIXES;
 }
 
 void MapGPSFilter::updateFilteredOwnPosition(const gps_fix& fix) {
@@ -111,23 +127,39 @@ void MapGPSFilter::updateFilteredOwnPosition(const gps_fix& fix) {
     // 1. Filtre anti-saut spatial absolu (Supersonic Spike Rejection)
     double distMeters = calcDist(ownPositionLat, ownPositionLon, lat, lon);
     double dtSeconds = (now - lastValidTime) / 1000.0;
+    bool rejected = false;
     if (dtSeconds > 0.0) {
         if (dtSeconds < 120.0) {
             double speedKmph = (distMeters / dtSeconds) * 3.6;
             if (speedKmph > MAX_SPEED_KMPH) {
                 ESP_LOGW(TAG, "GPS Jump rejected: %.1fm in %.1fs (%.1f km/h)",
                          distMeters, dtSeconds, speedKmph);
-                return;
+                rejected = true;
             }
         } else {
             // Long gap (>2 min): accept only if distance is reasonable (<5 km)
             if (distMeters > 5000.0) {
                 ESP_LOGW(TAG, "GPS Teleport rejected after long gap: %.1fm in %.1fs",
                          distMeters, dtSeconds);
-                return;
+                rejected = true;
             }
         }
     }
+    if (rejected) {
+        if (!confirmJump(lat, lon)) return;
+        // The receiver keeps reporting the same far place: it is the position.
+        ESP_LOGW(TAG, "GPS jump confirmed by %u consistent fixes: %.1fm, position reset",
+                 (unsigned)jumpCount, distMeters);
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+            ownPositionLat = lat;
+            ownPositionLon = lon;
+            xSemaphoreGive(_mutex);
+        }
+        jumpCount = 0;
+        lastValidTime = now;
+        return;
+    }
+    jumpCount = 0;
     lastValidTime = now;
 
     // 2. Poor signal freeze: HDOP > HDOP_FREEZE_THRESHOLD -> unconditional freeze

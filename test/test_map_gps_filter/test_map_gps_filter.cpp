@@ -263,6 +263,51 @@ TEST_F(MapGPSFilterTest, JumpFilterAccept) {
     EXPECT_GT(filter.getOwnLat(), 37.7750f);
 }
 
+// A wrong first fix taken with few satellites (here 10.6 km off) must not
+// block the filter: consistent 7+ satellite fixes elsewhere win in the end,
+// even when low-satellite fixes keep coming in between.
+TEST_F(MapGPSFilterTest, ConsistentJumpIsAcceptedAfterConfirmation) {
+    gps_fix wrong = makeFix(43.0000, 1.3700, 5, 1.0, 0.0);
+    filter.updateFilteredOwnPosition(wrong);
+    ASSERT_TRUE(filter.isOwnPositionValid());
+
+    uint32_t t = 0;
+    for (int i = 0; i < 4; i++) {
+        t += 500;
+#ifdef UNIT_TEST
+        MockArduino::current_millis = t;
+#endif
+        filter.updateFilteredOwnPosition(makeFix(43.0000, 1.3700, 5, 1.0, 0.0));  // low-sat
+        t += 500;
+#ifdef UNIT_TEST
+        MockArduino::current_millis = t;
+#endif
+        filter.updateFilteredOwnPosition(makeFix(42.9050 + i * 0.00001, 1.3700, 7, 1.0, 0.0));
+        EXPECT_NEAR(43.0000, filter.getOwnLat(), 0.001) << "jump accepted too early, fix " << i + 1;
+    }
+
+    t += 500;
+#ifdef UNIT_TEST
+    MockArduino::current_millis = t;
+#endif
+    filter.updateFilteredOwnPosition(makeFix(42.90505, 1.3700, 7, 1.0, 0.0));     // 5th agreeing fix
+    EXPECT_NEAR(42.9050, filter.getOwnLat(), 0.001);
+}
+
+// Scattered spikes never agree with each other: none of them is accepted.
+TEST_F(MapGPSFilterTest, ScatteredJumpsStayRejected) {
+    filter.updateFilteredOwnPosition(makeFix(43.0000, 1.3700, 7, 1.0, 0.0));
+    uint32_t t = 0;
+    for (int i = 0; i < 10; i++) {
+        t += 1000;
+#ifdef UNIT_TEST
+        MockArduino::current_millis = t;
+#endif
+        filter.updateFilteredOwnPosition(makeFix(43.0000 + (i % 2 ? 0.1 : -0.1) + i * 0.001, 1.3700, 7, 1.0, 0.0));
+        EXPECT_NEAR(43.0000, filter.getOwnLat(), 0.001);
+    }
+}
+
 TEST_F(MapGPSFilterTest, JitterFilterReject) {
     gps_fix fix1 = makeFix(37.7750, -122.4195, 7, 1.0, 10.0);
     filter.updateFilteredOwnPosition(fix1);

@@ -96,6 +96,15 @@ private:
     double lastRawLat;
     double lastRawLon;
 
+    // Jump confirmation: a rejected jump becomes the new position once
+    // JUMP_CONFIRM_FIXES consecutive 7+ satellite fixes agree with it. Without
+    // it, a wrong first fix (taken with 6 satellites or fewer) blocked the
+    // filter for good: every real fix looked like a jump.
+    double  jumpLat;
+    double  jumpLon;
+    uint8_t jumpCount;
+    bool confirmJump(double lat, double lon);
+
     // Own GPS trace (circular buffer)
     TracePoint ownTrace[OWN_TRACE_MAX_POINTS];
     uint16_t ownTraceCount;
@@ -110,6 +119,8 @@ private:
     // Constants — position filter
     static constexpr double MAX_SPEED_KMPH = 150.0;  // Spike rejection
     static constexpr double MIN_SPEED_KMPH = 3.0;    // Jitter filter (walking Doppler noise)
+    static constexpr uint8_t JUMP_CONFIRM_FIXES    = 5;      // consecutive agreeing fixes
+    static constexpr double  JUMP_CONFIRM_RADIUS_M = 100.0;  // agreement between those fixes
 
     // Constants — trace recording (SmartBeacon-like)
     static constexpr float TRACE_HEADING_DELTA = 11.0f;  // degrees — record on direction change
