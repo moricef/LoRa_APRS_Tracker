@@ -398,7 +398,7 @@ namespace VOICE_Loopback {
     //
     // VOX on: the radio moves to the voice channel. Under MIC, each 40 ms of
     // speech is processed, resampled to 8 kHz and encoded with Codec2 1600 as
-    // soon as it is captured; five frames (200 ms) make one LoRa packet:
+    // soon as it is captured; FRAMES_PER_PACKET frames make one LoRa packet:
     //   3C FF 10 | sequence | flags (1 start, 2 end) | frame count | 8 bytes per frame
     // A second T-Deck decodes and plays the packets as they arrive. Half-duplex:
     // packets received while transmitting are ignored.
@@ -410,14 +410,22 @@ namespace VOICE_Loopback {
     static const size_t   CHUNK_16K       = SAMPLE_RATE * 40 / 1000;   // 640 samples, one Codec2 1600 frame
     static const size_t   CHUNK_8K        = CHUNK_16K / 2;
     static const size_t   C2_BYTES        = 8;                         // Codec2 1600, 40 ms
-    static const size_t   FRAMES_PER_PACKET = 5;                       // 200 ms of speech per packet
+    // 120 ms of speech per packet: 72 ms of airtime at SF7/BW125 (60 % of the
+    // channel); 5 frames (200 ms) used 46 % but added 80 ms of delay.
+    static const size_t   FRAMES_PER_PACKET = 3;
     static const size_t   HEADER_BYTES    = 6;
     static const size_t   PACKET_BYTES    = HEADER_BYTES + FRAMES_PER_PACKET * C2_BYTES;
     static const size_t   TRIM_FRAMES     = 2;                         // 80 ms: release of the MIC button
     static const uint8_t  FLAG_START = 1, FLAG_END = 2;
     static const size_t   MAX_CHUNKS      = 30 * 25;                   // 30 s per transmission
-    static const uint32_t PREBUFFER_MS    = 150;                       // receiver reserve before playing
+    // Receiver reserve before playing. 0: the 128 ms speaker DMA is the reserve.
+    static const uint32_t PREBUFFER_MS    = 0;
     static const uint32_t SILENCE_END_MS  = 600;                       // end of a transmission without its end packet
+    // Radio silence between two packets: 120 ms of speech minus 72 ms of airtime.
+    // With single-shot RX, a read later than this missed the next packet. The
+    // voice channel now uses continuous RX: only a read later than about
+    // 120 ms (next packet fully received) loses one. Kept to compare.
+    static const uint32_t DEAF_LIMIT_MS   = 48;
     static const uint32_t RADIO_TASK_STACK = 24576;
 
     struct VoiceItem {
@@ -425,6 +433,7 @@ namespace VOICE_Loopback {
         uint8_t data[PACKET_BYTES];
         float   rssi, snr;
         float   freqError;      // Hz, received carrier minus our own frequency (SX1262 estimate)
+        uint32_t deafUs;        // radio not listening, from end-of-RX interrupt to read
     };
 
     static bool              radioMode   = false;
@@ -617,6 +626,7 @@ namespace VOICE_Loopback {
         uint32_t decMax = 0, decSum = 0, underflows = 0;
         float rssiSum = 0, snrSum = 0, rssiMin = 0;
         float freqSum = 0, freqMin = 0, freqMax = 0;
+        uint32_t deafSum = 0, deafMax = 0, deafOver = 0;   // over: longer than the gap between packets
         int64_t started = 0;
 
         auto finishTransmission = [&](const char *why) {
@@ -630,6 +640,9 @@ namespace VOICE_Loopback {
             const float freqAvg = received ? freqSum / received : 0.0f;
             ESP_LOGI(TAG, "  frequency error avg %.0f Hz (%.2f ppm), min %.0f, max %.0f Hz",
                      freqAvg, freqAvg / (VOICE_FREQUENCY / 1e6f), freqMin, freqMax);
+            ESP_LOGI(TAG, "  packet read delay after its interrupt: avg %.1f ms, max %.1f ms, %u times over %u ms",
+                     received ? deafSum / 1000.0f / received : 0.0f, deafMax / 1000.0f,
+                     (unsigned)deafOver, (unsigned)DEAF_LIMIT_MS);
             active = false;
         };
 
@@ -665,15 +678,16 @@ namespace VOICE_Loopback {
                 received = lost = frames = 0; decMax = decSum = 0;
                 rssiSum = snrSum = 0; rssiMin = item.rssi;
                 freqSum = 0; freqMin = freqMax = item.freqError;
+                deafSum = deafMax = deafOver = 0;
                 expected = seq;
                 started = esp_timer_get_time();
                 ESP_LOGI(TAG, "RX transmission starts (packet %u%s)", seq, (flags & FLAG_START) ? "" : ", start missed");
-                vTaskDelay(pdMS_TO_TICKS(PREBUFFER_MS));       // reserve against airtime jitter
+                if (PREBUFFER_MS) vTaskDelay(pdMS_TO_TICKS(PREBUFFER_MS));   // reserve against airtime jitter
             }
 
             const uint8_t gap = static_cast<uint8_t>(seq - expected);
             if (gap > 0 && gap < 32) {
-                // Codec2 has no concealment: a lost packet is 200 ms of silence.
+                // Codec2 has no concealment: a lost packet is 120 ms of silence.
                 lost += gap;
                 memset(pcm, 0, sizeof(pcm));
                 for (size_t i = 0; i < gap * FRAMES_PER_PACKET; i++) {
@@ -685,6 +699,9 @@ namespace VOICE_Loopback {
             rssiSum += item.rssi; snrSum += item.snr;
             rssiMin = std::min(rssiMin, item.rssi);
             freqSum += item.freqError;
+            deafSum += item.deafUs;
+            deafMax = std::max(deafMax, item.deafUs);
+            if (item.deafUs > DEAF_LIMIT_MS * 1000) deafOver++;
             freqMin = std::min(freqMin, item.freqError);
             freqMax = std::max(freqMax, item.freqError);
 
@@ -701,12 +718,13 @@ namespace VOICE_Loopback {
         }
     }
 
-    void onRadioFrame(const uint8_t *data, size_t length, float rssi, float snr, float freqErrorHz) {
+    void onRadioFrame(const uint8_t *data, size_t length, float rssi, float snr, float freqErrorHz,
+                      uint32_t deafUs) {
         if (!radioMode || transmitting || !rxPackets || length > PACKET_BYTES) return;
         VoiceItem item;
         item.length = static_cast<uint8_t>(length);
         memcpy(item.data, data, length);
-        item.rssi = rssi; item.snr = snr; item.freqError = freqErrorHz;
+        item.rssi = rssi; item.snr = snr; item.freqError = freqErrorHz; item.deafUs = deafUs;
         if (xQueueSend(rxPackets, &item, 0) != pdTRUE) ESP_LOGW(TAG, "RX voice queue full");
     }
 

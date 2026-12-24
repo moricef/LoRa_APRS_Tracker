@@ -23,7 +23,10 @@ namespace VOICE_Loopback {
 
     // Called by the LoRa receive path for a voice packet (3C FF 10 ...).
     // Copies it for the voice receiver; ignored outside the voice mode.
-    void onRadioFrame(const uint8_t *data, size_t length, float rssi, float snr, float freqErrorHz);
+    // deafUs: time from the end-of-RX interrupt to this read, while the radio
+    // does not listen (single-shot RX).
+    void onRadioFrame(const uint8_t *data, size_t length, float rssi, float snr, float freqErrorHz,
+                      uint32_t deafUs);
 
 }
 

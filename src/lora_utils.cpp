@@ -35,6 +35,7 @@
 #include "native_aprs.h"
 #include "lacf_tracker.h"
 #include "voice_loopback.h"
+#include <esp_timer.h>
 
 #include "display.h"
 #include "station_utils.h"
@@ -124,13 +125,23 @@ namespace LoRa_Utils {
     static int startRx() {
         operationDone = false;
         #ifdef HAS_SX1262
+        // Voice channel: continuous RX, so that a late read of one packet no
+        // longer makes the radio miss the next one (packets 48 ms apart).
+        // readData() reads the last packet at its buffer offset and clears the
+        // interrupt without leaving RX. APRS keeps the single-shot mode.
+        if (voiceActive) return radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF);
         return radio.startReceive(RADIOLIB_SX126X_RX_TIMEOUT_NONE);
         #else
         return radio.startReceive();
         #endif
     }
 
+    // Time of the last radio interrupt (end of RX or TX), for the voice mode
+    // measurement of how long the radio waits before it listens again.
+    static volatile uint32_t irqAtUs = 0;
+
     void setFlag(void) {
+        irqAtUs = static_cast<uint32_t>(esp_timer_get_time());
         operationDone = true;
     }
 
@@ -353,11 +364,11 @@ namespace LoRa_Utils {
         #if defined(HAS_SX1278) || defined(HAS_SX1276) || defined(HAS_1W_LORA)
             radio.setOutputPower(power);
         #endif
+        voiceActive = true;     // before startRx(): it selects the continuous RX mode
         startRx();
         loraSpiEnd();
         if (spiMutex) xSemaphoreGiveRecursive(spiMutex);
-        voiceActive = true;
-        ESP_LOGI(TAG, "LoRa voice channel: %ld Hz / SF%d / BW%ld / CR4/%d / power %d",
+        ESP_LOGI(TAG, "LoRa voice channel: %ld Hz / SF%d / BW%ld / CR4/%d / power %d, continuous RX",
                  frequency, spreadingFactor, bandwidth, codingRate4, power);
         return true;
     }
@@ -536,8 +547,11 @@ namespace LoRa_Utils {
         // Voice packets (3C FF 10) go to the voice receiver, never to APRS.
         if (state == RADIOLIB_ERR_NONE && length >= 3 &&
             buffer[0] == 0x3c && buffer[1] == 0xff && buffer[2] == 0x10) {
+            // Single-shot RX: the radio stays deaf from the interrupt until
+            // receivePacket() restarts it right after this read.
+            const uint32_t deafUs = static_cast<uint32_t>(esp_timer_get_time()) - irqAtUs;
             VOICE_Loopback::onRadioFrame(buffer, length, radio.getRSSI(), radio.getSNR(),
-                                         radio.getFrequencyError());
+                                         radio.getFrequencyError(), deafUs);
             text = "";
             return state;
         }
