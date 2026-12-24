@@ -1,4 +1,5 @@
-/* Voice loopback bench: microphone -> PSRAM -> speaker. Nothing is transmitted.
+/* Voice bench: microphone -> PSRAM -> speaker loopback (nothing transmitted),
+ * and the radio voice mode (VOX) that sends Codec2 1600 over LoRa.
  *
  * This file is part of LoRa APRS Tracker, GNU General Public License v3 or later.
  *
@@ -23,6 +24,13 @@
 #include "power_utils.h"
 #include "voice_loopback.h"
 #include "voice_codec_bench.h"
+#include <vector>
+#include <freertos/queue.h>
+#include <codec2.h>
+#include "configuration.h"
+#include "lora_utils.h"
+
+extern Beacon *currentBeacon;
 
 static const char *TAG = "Voice";
 
@@ -386,6 +394,379 @@ namespace VOICE_Loopback {
         vTaskDelete(nullptr);
     }
 
+    // ------------------------------------------------------- radio voice mode
+    //
+    // VOX on: the radio moves to the voice channel. Under MIC, each 40 ms of
+    // speech is processed, resampled to 8 kHz and encoded with Codec2 1600 as
+    // soon as it is captured; five frames (200 ms) make one LoRa packet:
+    //   3C FF 10 | sequence | flags (1 start, 2 end) | frame count | 8 bytes per frame
+    // A second T-Deck decodes and plays the packets as they arrive. Half-duplex:
+    // packets received while transmitting are ignored.
+
+    static const long     VOICE_FREQUENCY = 434500000;
+    static const int      VOICE_SF        = 7;
+    static const long     VOICE_BW        = 125000;
+    static const int      VOICE_CR        = 5;
+    static const size_t   CHUNK_16K       = SAMPLE_RATE * 40 / 1000;   // 640 samples, one Codec2 1600 frame
+    static const size_t   CHUNK_8K        = CHUNK_16K / 2;
+    static const size_t   C2_BYTES        = 8;                         // Codec2 1600, 40 ms
+    static const size_t   FRAMES_PER_PACKET = 5;                       // 200 ms of speech per packet
+    static const size_t   HEADER_BYTES    = 6;
+    static const size_t   PACKET_BYTES    = HEADER_BYTES + FRAMES_PER_PACKET * C2_BYTES;
+    static const size_t   TRIM_FRAMES     = 2;                         // 80 ms: release of the MIC button
+    static const uint8_t  FLAG_START = 1, FLAG_END = 2;
+    static const size_t   MAX_CHUNKS      = 30 * 25;                   // 30 s per transmission
+    static const uint32_t PREBUFFER_MS    = 150;                       // receiver reserve before playing
+    static const uint32_t SILENCE_END_MS  = 600;                       // end of a transmission without its end packet
+    static const uint32_t RADIO_TASK_STACK = 24576;
+
+    struct VoiceItem {
+        uint8_t length;
+        uint8_t data[PACKET_BYTES];
+        float   rssi, snr;
+    };
+
+    static bool              radioMode   = false;
+    static bool              radioReady  = false;     // codecs, queues and receiver task created
+    static std::atomic<bool> transmitting{false};
+    static struct CODEC2    *c2tx = nullptr, *c2rx = nullptr;
+    static QueueHandle_t     txPackets = nullptr, rxPackets = nullptr;
+    static lv_obj_t         *voxButton = nullptr, *voxLabel = nullptr;
+    static uint8_t           txSequence = 0;
+    static size_t            txDepthMax = 0;          // packets waiting before the radio, main loop
+
+    struct TxReport {
+        size_t   chunks, packets, dropped, trimmed;
+        uint32_t encMax, encSum, dspMax;
+        uint32_t overflows;
+    };
+    static TxReport txReport;
+
+    // Streaming version of the speech processing of the loopback: same filters,
+    // compressor and limiter, but the noise floor follows the speech instead of
+    // being measured on the whole take.
+    struct StreamDsp {
+        float b0, b1, b2, a1, a2, x1, x2, y1, y2;          // high-pass
+        float pb0, pb1, pb2, pa1, pa2, px1, px2, py1, py2;  // presence
+        float attack, release, rise, envelope, gain, noise, blockEnergy;
+        size_t blockCount;
+
+        void reset() {
+            const float fs = static_cast<float>(SAMPLE_RATE);
+            const float w0 = 2.0f * static_cast<float>(M_PI) * HPF_HZ / fs;
+            const float cw = cosf(w0), alpha = sinf(w0) / (2.0f * 0.70710678f), a0 = 1.0f + alpha;
+            b0 = (1.0f + cw) / 2.0f / a0; b1 = -(1.0f + cw) / a0; b2 = b0;
+            a1 = -2.0f * cw / a0; a2 = (1.0f - alpha) / a0;
+            const float pA = powf(10.0f, PRESENCE_DB / 40.0f);
+            const float pw0 = 2.0f * static_cast<float>(M_PI) * PRESENCE_HZ / fs;
+            const float pcw = cosf(pw0), pal = sinf(pw0) / 2.0f, pa0 = 1.0f + pal / pA;
+            pb0 = (1.0f + pal * pA) / pa0; pb1 = -2.0f * pcw / pa0; pb2 = (1.0f - pal * pA) / pa0;
+            pa1 = -2.0f * pcw / pa0; pa2 = (1.0f - pal / pA) / pa0;
+            attack  = expf(-1.0f / (ATTACK_MS * 0.001f * fs));
+            release = expf(-1.0f / (RELEASE_MS * 0.001f * fs));
+            rise    = expf(-1.0f / (GAIN_RISE_MS * 0.001f * fs));
+            x1 = x2 = y1 = y2 = px1 = px2 = py1 = py2 = 0;
+            envelope = 0; gain = 1.0f;
+            noise = 100.0f;                 // typical floor at 24 dB; falls on the first quiet block
+            blockEnergy = 0; blockCount = 0;
+        }
+
+        int16_t sample(float x) {
+            const float hp = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+            x2 = x1; x1 = x; y2 = y1; y1 = hp;
+            const float h = pb0 * hp + pb1 * px1 + pb2 * px2 - pa1 * py1 - pa2 * py2;
+            px2 = px1; px1 = hp; py2 = py1; py1 = h;
+
+            // Noise floor: minimum of the 10 ms block RMS, rising 0.2 % per block
+            // (about +20 % per second) so that it recovers from a quiet start.
+            blockEnergy += hp * hp;
+            if (++blockCount == BLOCK_FRAMES) {
+                const float rms = sqrtf(blockEnergy / BLOCK_FRAMES);
+                noise = rms < noise ? rms : noise * 1.002f;
+                blockEnergy = 0; blockCount = 0;
+            }
+
+            const float level = fabsf(h);
+            const float k = level > envelope ? attack : release;
+            envelope = k * envelope + (1.0f - k) * level;
+            const bool speech = envelope > GATE_FACTOR * 0.8f * noise;
+            const float wanted = speech ? constrain(TARGET_ENVELOPE / envelope, 1.0f, MAX_GAIN) : 1.0f;
+            const float g = wanted < gain ? attack : rise;
+            gain = g * gain + (1.0f - g) * wanted;
+            return static_cast<int16_t>(constrain(softLimit(h * gain), -32767.0f, 32767.0f));
+        }
+    };
+
+    // 16 kHz -> 8 kHz and back with the codec bench FIR, keeping the filter
+    // history from one 40 ms chunk to the next.
+    struct Decimator {
+        int16_t history[64] = {};
+        void run(const int16_t *in, int16_t *out) {     // CHUNK_16K in, CHUNK_8K out
+            int taps; const float *h = VOICE_Codec::resampleFir(taps);
+            for (size_t m = 0; m < CHUNK_8K; m++) {
+                float acc = 0;
+                for (int k = 0; k < taps; k++) {
+                    const long i = static_cast<long>(2 * m) - k;
+                    acc += h[k] * (i >= 0 ? in[i] : history[taps - 1 + i]);
+                }
+                out[m] = static_cast<int16_t>(constrain(acc, -32768.0f, 32767.0f));
+            }
+            for (int k = 0; k < taps - 1; k++) history[k] = in[CHUNK_16K - (taps - 1) + k];
+        }
+    };
+
+    struct Interpolator {
+        int16_t history[32] = {};                       // last input samples at 8 kHz
+        void run(const int16_t *in, int16_t *out) {     // CHUNK_8K in, CHUNK_16K out
+            int taps; const float *h = VOICE_Codec::resampleFir(taps);
+            const int keep = taps / 2 + 1;
+            for (size_t n = 0; n < CHUNK_16K; n++) {
+                float acc = 0;
+                for (int k = (n & 1); k < taps; k += 2) {
+                    const long i = (static_cast<long>(n) - k) / 2;   // n - k is even here
+                    acc += h[k] * (i >= 0 ? in[i] : history[keep + i]);
+                }
+                out[n] = static_cast<int16_t>(constrain(2.0f * acc, -32768.0f, 32767.0f));
+            }
+            for (int k = 0; k < keep; k++) history[k] = in[CHUNK_8K - keep + k];
+        }
+    };
+
+    static void sendPacket(const uint8_t *frames, size_t count, uint8_t flags) {
+        VoiceItem item = {};
+        item.data[0] = 0x3c; item.data[1] = 0xff; item.data[2] = 0x10;
+        item.data[3] = txSequence++;
+        item.data[4] = flags;
+        item.data[5] = static_cast<uint8_t>(count);
+        memcpy(item.data + HEADER_BYTES, frames, count * C2_BYTES);
+        item.length = static_cast<uint8_t>(HEADER_BYTES + count * C2_BYTES);
+        if (xQueueSend(txPackets, &item, 0) == pdTRUE) txReport.packets++;
+        else txReport.dropped++;
+    }
+
+    // Transmit side of the radio mode, run by the radio task (half-duplex: the
+    // receiver is idle meanwhile): encodes while the operator speaks.
+    static void radioCapture() {
+        static StreamDsp dsp;
+        static Decimator decimator;
+        int16_t mono[CHUNK_16K], low[CHUNK_8K];
+        // Encoded frames not yet packed; the last TRIM_FRAMES wait in case the
+        // MIC button is released right after them.
+        uint8_t pending[(FRAMES_PER_PACKET + TRIM_FRAMES) * C2_BYTES];
+        size_t pendingCount = 0;
+        bool first = true;
+
+        dsp.reset();
+        decimator = Decimator();
+        for (size_t i = 0; i < SKIP_BLOCKS; i++) {
+            if (!readBlock(buffer)) { report.error = "microphone read"; break; }
+        }
+        rxOverflows = 0;
+        const int64_t start = esp_timer_get_time();
+        while (!report.error && !stopRequested && txReport.chunks < MAX_CHUNKS) {
+            bool ok = true;
+            for (size_t b = 0; b < CHUNK_16K / BLOCK_FRAMES && ok; b++) {
+                ok = readBlock(buffer + b * BLOCK_FRAMES * SLOTS);
+            }
+            if (!ok) { report.error = "microphone read"; break; }
+
+            const int64_t t0 = esp_timer_get_time();
+            for (size_t i = 0; i < CHUNK_16K; i++) mono[i] = dsp.sample(buffer[i * SLOTS + MIC_SLOT]);
+            decimator.run(mono, low);
+            const int64_t t1 = esp_timer_get_time();
+            codec2_encode(c2tx, pending + pendingCount * C2_BYTES, low);
+            const uint32_t enc = esp_timer_get_time() - t1;
+            txReport.encSum += enc;
+            txReport.encMax = std::max(txReport.encMax, enc);
+            txReport.dspMax = std::max(txReport.dspMax, static_cast<uint32_t>(t1 - t0));
+            txReport.chunks++;
+            pendingCount++;
+
+            if (pendingCount == FRAMES_PER_PACKET + TRIM_FRAMES) {
+                sendPacket(pending, FRAMES_PER_PACKET, first ? FLAG_START : 0);
+                first = false;
+                memmove(pending, pending + FRAMES_PER_PACKET * C2_BYTES, TRIM_FRAMES * C2_BYTES);
+                pendingCount = TRIM_FRAMES;
+            }
+        }
+        report.recordMs = (esp_timer_get_time() - start) / 1000;
+
+        // The last frames hold the release of the MIC button: dropped.
+        txReport.trimmed = std::min(pendingCount, TRIM_FRAMES);
+        pendingCount -= txReport.trimmed;
+        sendPacket(pending, pendingCount, static_cast<uint8_t>(FLAG_END | (first ? FLAG_START : 0)));
+        txReport.overflows = rxOverflows;
+        micClose();             // otherwise the next press finds I2S1 still taken
+        report.stackFree = uxTaskGetStackHighWaterMark(nullptr);
+        state = FINISHED;
+    }
+
+    static std::atomic<bool> captureRequested{false};
+
+    // The single task of the radio mode: plays received packets as they come,
+    // and runs the capture when MIC is pressed. One task instead of two keeps
+    // the internal RAM needed for stacks within reach when Wi-Fi is on.
+    static void radioTask(void *) {
+        static Interpolator interpolator;
+        VoiceItem item;
+        int16_t low[CHUNK_8K], pcm[CHUNK_16K];
+        bool active = false;
+        uint8_t expected = 0;
+        size_t received = 0, lost = 0, frames = 0;
+        uint32_t decMax = 0, decSum = 0, underflows = 0;
+        float rssiSum = 0, snrSum = 0, rssiMin = 0;
+        int64_t started = 0;
+
+        auto finishTransmission = [&](const char *why) {
+            underflows = NOTIFICATION_Utils::speakerClose();
+            ESP_LOGI(TAG, "RX transmission %s after %u ms: %u packets, %u lost, %u frames played, underflows %u",
+                     why, (unsigned)((esp_timer_get_time() - started) / 1000), (unsigned)received,
+                     (unsigned)lost, (unsigned)frames, (unsigned)underflows);
+            ESP_LOGI(TAG, "  RSSI avg %.0f min %.0f dBm, SNR avg %.1f dB, decode per frame avg %u max %u us",
+                     received ? rssiSum / received : 0.0f, rssiMin, received ? snrSum / received : 0.0f,
+                     (unsigned)(frames ? decSum / frames : 0), (unsigned)decMax);
+            active = false;
+        };
+
+        int64_t lastPacket = 0;
+        for (;;) {
+            if (captureRequested) {
+                if (active) finishTransmission("cut by our own transmission");
+                radioCapture();
+                captureRequested = false;
+                continue;
+            }
+            if (xQueueReceive(rxPackets, &item, pdMS_TO_TICKS(20)) != pdTRUE) {
+                if (active && (esp_timer_get_time() - lastPacket) / 1000 > SILENCE_END_MS) {
+                    finishTransmission("timed out");
+                }
+                continue;
+            }
+            lastPacket = esp_timer_get_time();
+            const size_t count = item.data[5];
+            if (count > FRAMES_PER_PACKET || item.length != HEADER_BYTES + count * C2_BYTES) {
+                ESP_LOGW(TAG, "RX voice packet with a bad length (%u bytes)", (unsigned)item.length);
+                continue;
+            }
+            const uint8_t seq = item.data[3], flags = item.data[4];
+
+            if (!active) {
+                if (!NOTIFICATION_Utils::speakerOpen(SAMPLE_RATE)) {
+                    ESP_LOGE(TAG, "RX: speaker setup failed");
+                    continue;
+                }
+                active = true;
+                interpolator = Interpolator();
+                received = lost = frames = 0; decMax = decSum = 0;
+                rssiSum = snrSum = 0; rssiMin = item.rssi;
+                expected = seq;
+                started = esp_timer_get_time();
+                ESP_LOGI(TAG, "RX transmission starts (packet %u%s)", seq, (flags & FLAG_START) ? "" : ", start missed");
+                vTaskDelay(pdMS_TO_TICKS(PREBUFFER_MS));       // reserve against airtime jitter
+            }
+
+            const uint8_t gap = static_cast<uint8_t>(seq - expected);
+            if (gap > 0 && gap < 32) {
+                // Codec2 has no concealment: a lost packet is 200 ms of silence.
+                lost += gap;
+                memset(pcm, 0, sizeof(pcm));
+                for (size_t i = 0; i < gap * FRAMES_PER_PACKET; i++) {
+                    NOTIFICATION_Utils::speakerWrite(pcm, CHUNK_16K, IO_TIMEOUT_MS);
+                }
+            }
+            expected = seq + 1;
+            received++;
+            rssiSum += item.rssi; snrSum += item.snr;
+            rssiMin = std::min(rssiMin, item.rssi);
+
+            for (size_t f = 0; f < count; f++) {
+                const int64_t t = esp_timer_get_time();
+                codec2_decode(c2rx, low, item.data + HEADER_BYTES + f * C2_BYTES);
+                interpolator.run(low, pcm);
+                const uint32_t dec = esp_timer_get_time() - t;
+                decSum += dec; decMax = std::max(decMax, dec);
+                frames++;
+                NOTIFICATION_Utils::speakerWrite(pcm, CHUNK_16K, IO_TIMEOUT_MS);
+            }
+            if (flags & FLAG_END) finishTransmission("ended");
+        }
+    }
+
+    void onRadioFrame(const uint8_t *data, size_t length, float rssi, float snr) {
+        if (!radioMode || transmitting || !rxPackets || length > PACKET_BYTES) return;
+        VoiceItem item;
+        item.length = static_cast<uint8_t>(length);
+        memcpy(item.data, data, length);
+        item.rssi = rssi; item.snr = snr;
+        if (xQueueSend(rxPackets, &item, 0) != pdTRUE) ESP_LOGW(TAG, "RX voice queue full");
+    }
+
+    static bool radioPrepare() {
+        if (radioReady) return true;
+        c2tx = codec2_create(CODEC2_MODE_1600);
+        c2rx = codec2_create(CODEC2_MODE_1600);
+        txPackets = xQueueCreate(16, sizeof(VoiceItem));
+        rxPackets = xQueueCreate(16, sizeof(VoiceItem));
+        if (!c2tx || !c2rx || !txPackets || !rxPackets ||
+            xTaskCreatePinnedToCore(radioTask, "voiceRadio", RADIO_TASK_STACK, nullptr, 6, nullptr, 0) != pdPASS) {
+            ESP_LOGE(TAG, "Radio voice mode: not enough memory (largest internal block %u bytes)",
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            return false;
+        }
+        radioReady = true;
+        return true;
+    }
+
+    // ID frame in clear text on the voice channel, at the start and end of each transmission.
+    static void sendIdentification(const char *what) {
+        if (!currentBeacon) return;
+        String id = currentBeacon->callsign + ">APLVGL:>Voice test 434.500 " + what;
+        LoRa_Utils::sendNewPacket(id);
+    }
+
+    static void showVox() {
+        lv_label_set_text(voxLabel, radioMode ? "VOX" : "APRS");
+        lv_obj_set_style_bg_color(voxButton, lv_color_hex(radioMode ? 0x008800 : 0x333333), 0);
+    }
+
+    static void onVoxButton(lv_event_t *) {
+        if (state != IDLE) return;
+        if (!radioMode) {
+            if (!radioPrepare()) return;
+            if (!LoRa_Utils::setVoiceChannel(true, VOICE_FREQUENCY, VOICE_SF, VOICE_BW, VOICE_CR)) {
+                ESP_LOGW(TAG, "Voice channel refused: an APRS frame is still queued, try again");
+                return;
+            }
+            radioMode = true;
+            POWER_Utils::cpuBoost(POWER_Utils::CPU_BOOST_VOICE_RADIO);
+            NOTIFICATION_Utils::speakerReserve();
+        } else {
+            if (!LoRa_Utils::setVoiceChannel(false)) {
+                ESP_LOGW(TAG, "APRS profile refused: a voice packet is still queued, try again");
+                return;
+            }
+            radioMode = false;
+            NOTIFICATION_Utils::speakerRelease();
+            POWER_Utils::cpuRelax(POWER_Utils::CPU_BOOST_VOICE_RADIO);
+        }
+        ESP_LOGI(TAG, "Radio voice mode %s", radioMode ? "on (434.500 MHz, SF7, BW125, Codec2 1600)" : "off, back to APRS");
+        showVox();
+    }
+
+    // Main loop: hand voice packets to the LoRa queue, which belongs to the loop.
+    static void drainTxPackets() {
+        if (!txPackets) return;
+        VoiceItem item;
+        while (LoRa_Utils::txAvailable() > 0 && xQueueReceive(txPackets, &item, 0) == pdTRUE) {
+            if (!LoRa_Utils::sendRaw(std::vector<uint8_t>(item.data, item.data + item.length))) {
+                ESP_LOGW(TAG, "TX voice packet refused by the LoRa queue");
+            }
+        }
+        // Packets waiting before the radio: our queue plus the LoRa queue.
+        const size_t depth = uxQueueMessagesWaiting(txPackets) + (8 - LoRa_Utils::txAvailable());
+        txDepthMax = std::max(txDepthMax, depth);
+    }
+
     // ------------------------------------------------------------- main loop
 
     static void logMemory(const char *when) {
@@ -402,8 +783,9 @@ namespace VOICE_Loopback {
         codecStop();
         heap_caps_free(buffer);
         buffer = nullptr;
-        NOTIFICATION_Utils::speakerRelease();
+        if (!radioMode) NOTIFICATION_Utils::speakerRelease();   // the receiver keeps it in radio mode
         POWER_Utils::cpuRelax(POWER_Utils::CPU_BOOST_AUDIO);
+        transmitting = false;
         state = IDLE;
     }
 
@@ -422,19 +804,48 @@ namespace VOICE_Loopback {
         buffer = static_cast<int16_t *>(heap_caps_malloc(MAX_FRAMES * SLOTS * sizeof(int16_t), MALLOC_CAP_SPIRAM));
         // The codec needs its master clock before it is configured.
         bool ok = buffer && micOpen() && codecStart();
+        if (ok && radioMode) {
+            txReport = {};
+            txDepthMax = 0;
+            transmitting = true;
+            sendIdentification("start");
+        }
         if (ok) {
             state = RECORDING;
-            ok = xTaskCreatePinnedToCore(audioTask, "voice", AUDIO_TASK_STACK, nullptr, 6, nullptr, 0) == pdPASS;
+            if (radioMode) captureRequested = true;      // the radio task runs the capture
+            else ok = xTaskCreatePinnedToCore(audioTask, "voice", AUDIO_TASK_STACK,
+                                              nullptr, 6, nullptr, 0) == pdPASS;
         }
         if (!ok) {
             failures++;
-            ESP_LOGE(TAG, "Cycle %u could not start", (unsigned)cycles);
+            ESP_LOGE(TAG, "Cycle %u could not start (largest internal block %u bytes)", (unsigned)cycles,
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
             micClose();
             release();
         }
     }
 
+    static void finishRadio() {
+        sendIdentification("end");
+        if (report.error) {
+            failures++;
+            ESP_LOGE(TAG, "TX transmission %u failed: %s", (unsigned)cycles, report.error);
+        }
+        const TxReport &t = txReport;
+        ESP_LOGI(TAG, "TX transmission %u: %u ms spoken, %u frames encoded (%u trimmed), %u packets queued, %u dropped",
+                 (unsigned)cycles, (unsigned)report.recordMs, (unsigned)t.chunks, (unsigned)t.trimmed,
+                 (unsigned)t.packets, (unsigned)t.dropped);
+        ESP_LOGI(TAG, "  per 40 ms frame: encode avg %u max %u us, processing max %u us; capture overflows %u",
+                 (unsigned)(t.chunks ? t.encSum / t.chunks : 0), (unsigned)t.encMax, (unsigned)t.dspMax,
+                 (unsigned)t.overflows);
+        ESP_LOGI(TAG, "  packets waiting before the radio: at most %u; radio task stack left %u of %u bytes",
+                 (unsigned)txDepthMax, (unsigned)report.stackFree, (unsigned)RADIO_TASK_STACK);
+        release();
+        logMemory("after transmission");
+    }
+
     static void finish() {
+        if (radioMode) { finishRadio(); return; }
         if (report.error) {
             failures++;
             ESP_LOGE(TAG, "Cycle %u failed: %s", (unsigned)cycles, report.error);
@@ -497,10 +908,10 @@ namespace VOICE_Loopback {
         ESP_LOGI(TAG, "Packets dropped in each take: %u in a row", lossBurst);
     }
 
-    static lv_obj_t *smallButton(int yOffset, lv_event_cb_t callback, lv_obj_t **text) {
+    static lv_obj_t *smallButton(int xOffset, int yOffset, lv_event_cb_t callback, lv_obj_t **text) {
         lv_obj_t *b = lv_btn_create(lv_layer_top());
         lv_obj_set_size(b, 48, 32);
-        lv_obj_align(b, LV_ALIGN_RIGHT_MID, -4, yOffset);
+        lv_obj_align(b, LV_ALIGN_RIGHT_MID, xOffset, yOffset);
         lv_obj_set_style_bg_opa(b, LV_OPA_80, 0);
         lv_obj_set_style_bg_color(b, lv_color_hex(0x333333), 0);
         lv_obj_add_event_cb(b, callback, LV_EVENT_CLICKED, nullptr);
@@ -523,9 +934,12 @@ namespace VOICE_Loopback {
         lv_label_set_text(label, "MIC");
         lv_obj_set_style_bg_color(button, lv_color_hex(0x555555), 0);
 
-        codecButton = smallButton(-56, onCodecButton, &codecLabel);
-        lossButton  = smallButton(56, onLossButton, &lossLabel);
+        codecButton = smallButton(-4, -56, onCodecButton, &codecLabel);
+        lossButton  = smallButton(-4, 56, onLossButton, &lossLabel);
+        // Left of MIC: below, it covered the SET button of the dashboard.
+        voxButton   = smallButton(-56, 0, onVoxButton, &voxLabel);
         showSettings();
+        showVox();
         logMemory("before first cycle");
     }
 
@@ -539,6 +953,7 @@ namespace VOICE_Loopback {
 
     void loop() {
         if (!button) createButton();
+        drainTxPackets();
         if (state == FINISHED) finish();
         showState(state);
     }

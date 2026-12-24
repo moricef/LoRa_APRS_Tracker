@@ -40,8 +40,10 @@
     bool i2sInitialized = false;
 
     #ifdef I2S_CHANNEL_DRIVER
+        // 8 x 256 frames: 128 ms at 16 kHz, so that decoding a 40 ms voice frame
+        // (about 26 ms) never empties the speaker; about 46 ms for beeps at 44.1 kHz.
         #define I2S_DMA_BUFFERS 8
-        #define I2S_DMA_FRAMES  64
+        #define I2S_DMA_FRAMES  256
 
         static const char *TAG = "Notification";
         static i2s_chan_handle_t        speaker = nullptr;
@@ -239,7 +241,7 @@ namespace NOTIFICATION_Utils {
 
     uint32_t speakerClose() {
         const uint32_t underflows = speakerUnderflows;
-        delay(40);      // the DMA still holds up to 512 samples, 32 ms at 16 kHz
+        delay(140);     // the DMA still holds up to 8 x 256 samples, 128 ms at 16 kHz
         setSpeakerRate(I2S_SAMPLE_RATE);
         return underflows;
     }

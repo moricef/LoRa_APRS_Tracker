@@ -55,7 +55,7 @@ namespace POWER_Utils {
 
     // 240 MHz while the map or the audio needs it, 80 MHz once neither does.
     // Main loop only.
-    enum CpuBoost : uint8_t { CPU_BOOST_MAP = 1, CPU_BOOST_AUDIO = 2 };
+    enum CpuBoost : uint8_t { CPU_BOOST_MAP = 1, CPU_BOOST_AUDIO = 2, CPU_BOOST_VOICE_RADIO = 4 };
     void cpuBoost(CpuBoost user);
     void cpuRelax(CpuBoost user);
     void lowerCpuFrequency();

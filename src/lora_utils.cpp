@@ -34,6 +34,7 @@
 #include "lora_utils.h"
 #include "native_aprs.h"
 #include "lacf_tracker.h"
+#include "voice_loopback.h"
 
 #include "display.h"
 #include "station_utils.h"
@@ -114,6 +115,7 @@ namespace LoRa_Utils {
     static uint32_t lastAnnouncement = 0;
     static bool announced = false;
     static bool reapplyProfile = false;
+    static bool voiceActive = false;     // radio on the voice channel
 
     bool txPending() { return tx.pending(); }
     size_t txAvailable() { return tx.available(); }
@@ -272,6 +274,7 @@ namespace LoRa_Utils {
             reapplyProfile = true;
             return;
         }
+        voiceActive = false;
         // Apply current loraIndex configuration to radio
         // Safety check: ensure loraIndex is valid
         if (loraIndex < 0 || loraIndex >= loraIndexSize) {
@@ -329,6 +332,44 @@ namespace LoRa_Utils {
         currentLoRainfo += String(currentLoRaType->codingRate4);
 
         ESP_LOGI(TAG, "%s", currentLoRainfo.c_str());
+    }
+
+    bool setVoiceChannel(bool on, long frequency, int spreadingFactor, long bandwidth, int codingRate4) {
+        if (!loraInitOk || txPending()) return false;
+        if (!on) {
+            applyLoraConfig();
+            return true;
+        }
+        const int power = currentLoRaType ? currentLoRaType->power : 20;
+        if (spiMutex) xSemaphoreTakeRecursive(spiMutex, portMAX_DELAY);
+        loraSpiBegin();
+        radio.setFrequency(frequency / 1000000.0f);
+        radio.setSpreadingFactor(spreadingFactor);
+        radio.setBandwidth(bandwidth / 1000.0f);
+        radio.setCodingRate(codingRate4);
+        #if (defined(HAS_SX1268) || defined(HAS_SX1262)) && !defined(HAS_1W_LORA)
+            radio.setOutputPower(constrain(power + 2, -9, 22));   // same rule as the APRS profile
+        #endif
+        #if defined(HAS_SX1278) || defined(HAS_SX1276) || defined(HAS_1W_LORA)
+            radio.setOutputPower(power);
+        #endif
+        startRx();
+        loraSpiEnd();
+        if (spiMutex) xSemaphoreGiveRecursive(spiMutex);
+        voiceActive = true;
+        ESP_LOGI(TAG, "LoRa voice channel: %ld Hz / SF%d / BW%ld / CR4/%d / power %d",
+                 frequency, spreadingFactor, bandwidth, codingRate4, power);
+        return true;
+    }
+
+    bool voiceChannel() { return voiceActive; }
+
+    bool sendRaw(const std::vector<uint8_t>& frame) {
+        if (!loraInitOk || frame.empty() || frame.size() > 255) return false;
+        LoRaTx::Packet packet;
+        packet.first = frame;
+        packet.readyAt = millis();
+        return tx.push(std::move(packet));
     }
 
     void changeFreq() {
@@ -491,6 +532,15 @@ namespace LoRa_Utils {
         size_t length = radio.getPacketLength();
         if (length > sizeof(buffer) - 1) length = sizeof(buffer) - 1;
         int state = radio.readData(buffer, length);
+        #ifdef VOICE_LOOPBACK
+        // Voice packets (3C FF 10) go to the voice receiver, never to APRS.
+        if (state == RADIOLIB_ERR_NONE && length >= 3 &&
+            buffer[0] == 0x3c && buffer[1] == 0xff && buffer[2] == 0x10) {
+            VOICE_Loopback::onRadioFrame(buffer, length, radio.getRSSI(), radio.getSNR());
+            text = "";
+            return state;
+        }
+        #endif
         if (state == RADIOLIB_ERR_NONE) text = payloadToText(buffer, length, received);
         return state;
     }
@@ -614,7 +664,8 @@ namespace LoRa_Utils {
             if (led >= 0 && led <= 48) digitalWrite(led, HIGH);
             // The existing sound routine waits on I2S or LEDC. Keep its position
             // before the first frame without making loop() wait for the tones.
-            if (Config.notification.buzzerActive && Config.notification.txBeep && !sounding) {
+            // No TX beep on the voice channel: one would sound every 200 ms.
+            if (Config.notification.buzzerActive && Config.notification.txBeep && !sounding && !voiceActive) {
                 soundStarted = now();
                 sounding = true;
                 if (xTaskCreate([](void* context) {

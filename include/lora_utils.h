@@ -70,6 +70,15 @@ namespace LoRa_Utils {
     ReceivedLoRaPacket receivePacket();
     void sleepRadio();
 
+    // Voice channel (VOICE_LOOPBACK builds): the radio leaves the APRS profile
+    // for the given frequency, SF, bandwidth and CR, at the profile's power.
+    // Refused (false) while a frame is queued. Off restores the APRS profile.
+    bool setVoiceChannel(bool on, long frequency = 0, int spreadingFactor = 0,
+                         long bandwidth = 0, int codingRate4 = 0);
+    bool voiceChannel();
+    // Queues a binary frame as is (voice packets). False when the queue is full.
+    bool sendRaw(const std::vector<uint8_t>& frame);
+
 }
 
 #endif

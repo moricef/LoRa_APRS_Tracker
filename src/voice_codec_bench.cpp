@@ -73,6 +73,12 @@ namespace VOICE_Codec {
         firReady = true;
     }
 
+    const float *resampleFir(int &taps) {
+        buildFir();
+        taps = FIR_TAPS;
+        return fir;
+    }
+
     static int16_t clip16(float v) {
         return static_cast<int16_t>(constrain(v, -32768.0f, 32767.0f));
     }

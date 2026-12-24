@@ -490,7 +490,9 @@ void loop() {
             gpsQualityOk = (gpsFix.satellites >= 6) && (gpsHdop() <= 5.0f);
         }
 
-        if (sendUpdate && gps_loc_update && gpsQualityOk) {
+        if (LoRa_Utils::voiceChannel()) {
+            // Voice channel: APRS beacons wait until the radio is back on the APRS profile.
+        } else if (sendUpdate && gps_loc_update && gpsQualityOk) {
             STATION_Utils::sendBeacon();
         } else if (sendUpdate && gps_loc_update && !gpsQualityOk) {
             // Rate-limited log: at most once every 30 seconds to avoid serial flood

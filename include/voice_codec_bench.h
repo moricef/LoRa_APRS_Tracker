@@ -36,6 +36,10 @@ namespace VOICE_Codec {
         uint32_t totalMs;         // whole take through the codec, resampling included
     };
 
+    // Low-pass FIR (cutoff 3.4 kHz at 16 kHz) used for 16 kHz <-> 8 kHz,
+    // shared with the radio voice mode.
+    const float *resampleFir(int &taps);
+
     // in: processed mono speech at 16 kHz. out: decoded speech at 16 kHz,
     // room for frames samples. lossBurst consecutive packets are dropped in
     // the middle of the take. Returns the number of samples written to out.
