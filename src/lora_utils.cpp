@@ -536,7 +536,8 @@ namespace LoRa_Utils {
         // Voice packets (3C FF 10) go to the voice receiver, never to APRS.
         if (state == RADIOLIB_ERR_NONE && length >= 3 &&
             buffer[0] == 0x3c && buffer[1] == 0xff && buffer[2] == 0x10) {
-            VOICE_Loopback::onRadioFrame(buffer, length, radio.getRSSI(), radio.getSNR());
+            VOICE_Loopback::onRadioFrame(buffer, length, radio.getRSSI(), radio.getSNR(),
+                                         radio.getFrequencyError());
             text = "";
             return state;
         }

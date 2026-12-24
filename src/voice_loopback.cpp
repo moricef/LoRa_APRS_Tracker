@@ -424,6 +424,7 @@ namespace VOICE_Loopback {
         uint8_t length;
         uint8_t data[PACKET_BYTES];
         float   rssi, snr;
+        float   freqError;      // Hz, received carrier minus our own frequency (SX1262 estimate)
     };
 
     static bool              radioMode   = false;
@@ -615,6 +616,7 @@ namespace VOICE_Loopback {
         size_t received = 0, lost = 0, frames = 0;
         uint32_t decMax = 0, decSum = 0, underflows = 0;
         float rssiSum = 0, snrSum = 0, rssiMin = 0;
+        float freqSum = 0, freqMin = 0, freqMax = 0;
         int64_t started = 0;
 
         auto finishTransmission = [&](const char *why) {
@@ -625,6 +627,9 @@ namespace VOICE_Loopback {
             ESP_LOGI(TAG, "  RSSI avg %.0f min %.0f dBm, SNR avg %.1f dB, decode per frame avg %u max %u us",
                      received ? rssiSum / received : 0.0f, rssiMin, received ? snrSum / received : 0.0f,
                      (unsigned)(frames ? decSum / frames : 0), (unsigned)decMax);
+            const float freqAvg = received ? freqSum / received : 0.0f;
+            ESP_LOGI(TAG, "  frequency error avg %.0f Hz (%.2f ppm), min %.0f, max %.0f Hz",
+                     freqAvg, freqAvg / (VOICE_FREQUENCY / 1e6f), freqMin, freqMax);
             active = false;
         };
 
@@ -659,6 +664,7 @@ namespace VOICE_Loopback {
                 interpolator = Interpolator();
                 received = lost = frames = 0; decMax = decSum = 0;
                 rssiSum = snrSum = 0; rssiMin = item.rssi;
+                freqSum = 0; freqMin = freqMax = item.freqError;
                 expected = seq;
                 started = esp_timer_get_time();
                 ESP_LOGI(TAG, "RX transmission starts (packet %u%s)", seq, (flags & FLAG_START) ? "" : ", start missed");
@@ -678,6 +684,9 @@ namespace VOICE_Loopback {
             received++;
             rssiSum += item.rssi; snrSum += item.snr;
             rssiMin = std::min(rssiMin, item.rssi);
+            freqSum += item.freqError;
+            freqMin = std::min(freqMin, item.freqError);
+            freqMax = std::max(freqMax, item.freqError);
 
             for (size_t f = 0; f < count; f++) {
                 const int64_t t = esp_timer_get_time();
@@ -692,12 +701,12 @@ namespace VOICE_Loopback {
         }
     }
 
-    void onRadioFrame(const uint8_t *data, size_t length, float rssi, float snr) {
+    void onRadioFrame(const uint8_t *data, size_t length, float rssi, float snr, float freqErrorHz) {
         if (!radioMode || transmitting || !rxPackets || length > PACKET_BYTES) return;
         VoiceItem item;
         item.length = static_cast<uint8_t>(length);
         memcpy(item.data, data, length);
-        item.rssi = rssi; item.snr = snr;
+        item.rssi = rssi; item.snr = snr; item.freqError = freqErrorHz;
         if (xQueueSend(rxPackets, &item, 0) != pdTRUE) ESP_LOGW(TAG, "RX voice queue full");
     }
 
@@ -719,7 +728,7 @@ namespace VOICE_Loopback {
 
     // ID frame in clear text on the voice channel, at the start and end of each transmission.
     static void sendIdentification(const char *what) {
-        if (!currentBeacon) return;
+        if (!currentBeacon || !LoRa_Utils::voiceChannel()) return;   // only on the voice channel
         String id = currentBeacon->callsign + ">APLVGL:>Voice test 434.500 " + what;
         LoRa_Utils::sendNewPacket(id);
     }
@@ -753,9 +762,26 @@ namespace VOICE_Loopback {
         showVox();
     }
 
+    // Main loop: a LoRa profile applied during the VOX mode (web configuration,
+    // keyboard) puts the radio back on that profile. Return to the voice
+    // channel as soon as the transmit queue is empty.
+    static void keepVoiceChannel() {
+        if (!radioMode || LoRa_Utils::voiceChannel()) return;
+        static bool warned = false;
+        if (!warned) {
+            ESP_LOGW(TAG, "Radio left the voice channel (LoRa profile applied), voice packets held");
+            warned = true;
+        }
+        if (LoRa_Utils::setVoiceChannel(true, VOICE_FREQUENCY, VOICE_SF, VOICE_BW, VOICE_CR)) {
+            ESP_LOGW(TAG, "Radio back on the voice channel");
+            warned = false;
+        }
+    }
+
     // Main loop: hand voice packets to the LoRa queue, which belongs to the loop.
     static void drainTxPackets() {
-        if (!txPackets) return;
+        // Never send voice on another channel than the voice one.
+        if (!txPackets || !LoRa_Utils::voiceChannel()) return;
         VoiceItem item;
         while (LoRa_Utils::txAvailable() > 0 && xQueueReceive(txPackets, &item, 0) == pdTRUE) {
             if (!LoRa_Utils::sendRaw(std::vector<uint8_t>(item.data, item.data + item.length))) {
@@ -953,6 +979,7 @@ namespace VOICE_Loopback {
 
     void loop() {
         if (!button) createButton();
+        keepVoiceChannel();
         drainTxPackets();
         if (state == FINISHED) finish();
         showState(state);
