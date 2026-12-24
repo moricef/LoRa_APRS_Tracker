@@ -22,6 +22,7 @@
 #include "notification_utils.h"
 #include "power_utils.h"
 #include "voice_loopback.h"
+#include "voice_codec_bench.h"
 
 static const char *TAG = "Voice";
 
@@ -58,9 +59,19 @@ namespace VOICE_Loopback {
 
     static i2s_chan_handle_t rxChannel = nullptr;
     static int16_t *buffer     = nullptr;
+    static int16_t *playback   = nullptr;   // processed take, or its decoded copy
     static lv_obj_t *button    = nullptr;
     static lv_obj_t *label     = nullptr;
     static State     shown     = IDLE;
+
+    // Codec bench settings, changed only between cycles.
+    static VOICE_Codec::Profile profile   = VOICE_Codec::PCM;
+    static unsigned             lossBurst = 0;          // consecutive packets dropped, 0..3
+    static const unsigned       MAX_LOSS_BURST = 3;
+    static lv_obj_t *codecButton = nullptr, *codecLabel = nullptr;
+    static lv_obj_t *lossButton  = nullptr, *lossLabel  = nullptr;
+    // Opus keeps its work buffers on the stack.
+    static const uint32_t AUDIO_TASK_STACK = 32768;
 
     // Written by the task before FINISHED, read by the main loop after it.
     struct Report {
@@ -79,6 +90,9 @@ namespace VOICE_Loopback {
         uint32_t rxOverflows;
         uint32_t txUnderflows;
         uint32_t stackFree;
+        VOICE_Codec::Profile profile;
+        unsigned lossBurst;
+        VOICE_Codec::Stats   codec;
     };
     static Report   report;
     static uint32_t cycles   = 0;
@@ -340,7 +354,7 @@ namespace VOICE_Loopback {
         if (!NOTIFICATION_Utils::speakerOpen(SAMPLE_RATE)) { report.error = "speaker setup"; return; }
         const int64_t start = esp_timer_get_time();
         for (size_t done = 0; done < report.playFrames; done += BLOCK_FRAMES) {
-            if (!NOTIFICATION_Utils::speakerWrite(buffer + done, BLOCK_FRAMES, IO_TIMEOUT_MS)) {
+            if (!NOTIFICATION_Utils::speakerWrite(playback + done, BLOCK_FRAMES, IO_TIMEOUT_MS)) {
                 report.error = "speaker write";
                 break;
             }
@@ -355,7 +369,17 @@ namespace VOICE_Loopback {
         if (!report.error && report.frames >= MIN_FRAMES) {
             state = PLAYING;
             extractVoice();
-            play();
+            playback = buffer;
+            if (report.profile != VOICE_Codec::PCM) {
+                // The decoded copy goes after the processed take, which uses
+                // at most MAX_FRAMES samples of the 4-slot buffer.
+                int16_t *decoded = buffer + MAX_FRAMES;
+                const size_t n = VOICE_Codec::run(report.profile, report.lossBurst, buffer,
+                                                  report.playFrames, decoded, report.codec);
+                if (report.codec.error) report.error = report.codec.error;
+                else { playback = decoded; report.playFrames = n; }
+            }
+            if (!report.error) play();
         }
         report.stackFree = uxTaskGetStackHighWaterMark(nullptr);
         state = FINISHED;
@@ -387,6 +411,8 @@ namespace VOICE_Loopback {
         if (state != IDLE) return;
         cycles++;
         report = {};
+        report.profile   = profile;
+        report.lossBurst = lossBurst;
         stopRequested = false;
         rxOverflows   = 0;
 
@@ -398,7 +424,7 @@ namespace VOICE_Loopback {
         bool ok = buffer && micOpen() && codecStart();
         if (ok) {
             state = RECORDING;
-            ok = xTaskCreatePinnedToCore(audioTask, "voice", 4096, nullptr, 6, nullptr, 0) == pdPASS;
+            ok = xTaskCreatePinnedToCore(audioTask, "voice", AUDIO_TASK_STACK, nullptr, 6, nullptr, 0) == pdPASS;
         }
         if (!ok) {
             failures++;
@@ -424,8 +450,18 @@ namespace VOICE_Loopback {
             }
             ESP_LOGI(TAG, "  processed: noise floor %.0f, gain avg %.1f max %.1f, output rms %.0f peak %d",
                      report.noiseFloor, report.gainAverage, report.gainMax, report.outRms, report.outPeak);
-            ESP_LOGI(TAG, "  task stack left %u bytes, failures so far %u",
-                     (unsigned)report.stackFree, (unsigned)failures);
+            if (report.profile != VOICE_Codec::PCM) {
+                const VOICE_Codec::Stats &c = report.codec;
+                ESP_LOGI(TAG, "  codec %s, %u ms packets: %u packets of %u-%u bytes, %u lost on purpose, %u ms in total",
+                         VOICE_Codec::name(report.profile), (unsigned)VOICE_Codec::PACKET_MS,
+                         (unsigned)c.packets, (unsigned)c.bytesMin, (unsigned)c.bytesMax, (unsigned)c.lost,
+                         (unsigned)c.totalMs);
+                ESP_LOGI(TAG, "  encode us: median %u, p95 %u, max %u | decode us: median %u, p95 %u, max %u",
+                         (unsigned)c.encMedian, (unsigned)c.encP95, (unsigned)c.encMax,
+                         (unsigned)c.decMedian, (unsigned)c.decP95, (unsigned)c.decMax);
+            }
+            ESP_LOGI(TAG, "  task stack left %u of %u bytes, failures so far %u",
+                     (unsigned)report.stackFree, (unsigned)AUDIO_TASK_STACK, (unsigned)failures);
         }
         release();
         logMemory("after cycle");
@@ -436,6 +472,41 @@ namespace VOICE_Loopback {
         const lv_event_code_t code = lv_event_get_code(event);
         if (code == LV_EVENT_PRESSED) start();
         else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) stopRequested = true;
+    }
+
+    // Codec and loss settings: shown on two small buttons around MIC, changed
+    // by a tap, only between cycles.
+    static void showSettings() {
+        lv_label_set_text(codecLabel, VOICE_Codec::shortName(profile));
+        char text[8];
+        snprintf(text, sizeof(text), "P%u", lossBurst);
+        lv_label_set_text(lossLabel, text);
+    }
+
+    static void onCodecButton(lv_event_t *) {
+        if (state != IDLE) return;
+        profile = static_cast<VOICE_Codec::Profile>((profile + 1) % VOICE_Codec::PROFILE_COUNT);
+        showSettings();
+        ESP_LOGI(TAG, "Codec: %s", VOICE_Codec::name(profile));
+    }
+
+    static void onLossButton(lv_event_t *) {
+        if (state != IDLE) return;
+        lossBurst = (lossBurst + 1) % (MAX_LOSS_BURST + 1);
+        showSettings();
+        ESP_LOGI(TAG, "Packets dropped in each take: %u in a row", lossBurst);
+    }
+
+    static lv_obj_t *smallButton(int yOffset, lv_event_cb_t callback, lv_obj_t **text) {
+        lv_obj_t *b = lv_btn_create(lv_layer_top());
+        lv_obj_set_size(b, 48, 32);
+        lv_obj_align(b, LV_ALIGN_RIGHT_MID, -4, yOffset);
+        lv_obj_set_style_bg_opa(b, LV_OPA_80, 0);
+        lv_obj_set_style_bg_color(b, lv_color_hex(0x333333), 0);
+        lv_obj_add_event_cb(b, callback, LV_EVENT_CLICKED, nullptr);
+        *text = lv_label_create(b);
+        lv_obj_center(*text);
+        return b;
     }
 
     static void createButton() {
@@ -451,6 +522,10 @@ namespace VOICE_Loopback {
         lv_obj_center(label);
         lv_label_set_text(label, "MIC");
         lv_obj_set_style_bg_color(button, lv_color_hex(0x555555), 0);
+
+        codecButton = smallButton(-56, onCodecButton, &codecLabel);
+        lossButton  = smallButton(56, onLossButton, &lossLabel);
+        showSettings();
         logMemory("before first cycle");
     }
 

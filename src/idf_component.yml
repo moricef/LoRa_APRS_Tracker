@@ -6,3 +6,7 @@ dependencies:
     version: "^1.3.4"
   espressif/dl_fft:
     version: "*"
+  # Voice codec bench (VOICE_LOOPBACK builds). libopus is BSD, this port MIT;
+  # fixed point, with Xtensa LX7 optimisations on the ESP32-S3.
+  78/esp-opus:
+    version: "1.0.5"
